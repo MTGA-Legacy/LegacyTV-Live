@@ -288,6 +288,7 @@ class _TvPageState extends State<TvPage> {
             Expanded(
               child: ListView.builder(
                 controller: _panelScrollController,
+                itemExtent: 62,
                 itemCount: store.channels.length,
                 itemBuilder: (context, index) {
                   final channel = store.channels[index];
