@@ -297,7 +297,7 @@ class _TvPageState extends State<TvPage> {
                 },
               ),
             ),
-            const Padding(padding: EdgeInsets.fromLTRB(28, 12, 20, 24), child: Text('上下换台 · OK 确认 · 返回关闭', style: TextStyle(color: Colors.white38, fontSize: 16)),
+            const Padding(padding: EdgeInsets.fromLTRB(28, 12, 20, 24), child: Text('上下换台 · OK 确认 · 返回关闭', style: TextStyle(color: Colors.white38, fontSize: 16))),
           ]),
         ),
       ),
