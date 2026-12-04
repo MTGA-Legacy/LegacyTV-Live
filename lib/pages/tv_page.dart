@@ -21,6 +21,7 @@ class TvPage extends StatefulWidget {
 
 class _TvPageState extends State<TvPage> {
   final _focusNode = FocusNode();
+  final _panelScrollController = ScrollController();
   final _logger = LoggerStore.create('主界面');
   bool _panelVisible = false;
   int _panelIndex = 0;
@@ -69,6 +70,7 @@ class _TvPageState extends State<TvPage> {
     store.removeListener(_onStoreChanged);
     player.removeListener(_onPlayerChanged);
     _focusNode.dispose();
+    _panelScrollController.dispose();
     super.dispose();
   }
 
@@ -79,6 +81,7 @@ class _TvPageState extends State<TvPage> {
       _panelIndex = currentIndex < 0 ? 0 : currentIndex;
       _panelVisible = true;
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollPanelToSelection());
   }
 
   void _selectPanelChannel() {
@@ -89,12 +92,22 @@ class _TvPageState extends State<TvPage> {
     unawaited(store.select(channel));
   }
 
+  void _scrollPanelToSelection() {
+    if (!_panelVisible || !_panelScrollController.hasClients || store.channels.isEmpty) return;
+    final itemHeight = 62.0;
+    final viewport = _panelScrollController.position.viewportDimension;
+    final target = (_panelIndex * itemHeight) - (viewport - itemHeight) / 2;
+    final max = _panelScrollController.position.maxScrollExtent;
+    _panelScrollController.animateTo(target.clamp(0.0, max), duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowUp) {
       if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex - 1 + store.channels.length) % store.channels.length);
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollPanelToSelection());
       } else {
         unawaited(_switchChannel(-1));
       }
@@ -103,6 +116,7 @@ class _TvPageState extends State<TvPage> {
     if (key == LogicalKeyboardKey.arrowDown) {
       if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex + 1) % store.channels.length);
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollPanelToSelection());
       } else {
         unawaited(_switchChannel(1));
       }
@@ -273,6 +287,7 @@ class _TvPageState extends State<TvPage> {
             const Padding(padding: EdgeInsets.fromLTRB(28, 26, 20, 20), child: Text('频道', style: TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w600))),
             Expanded(
               child: ListView.builder(
+                controller: _panelScrollController,
                 itemCount: store.channels.length,
                 itemBuilder: (context, index) {
                   final channel = store.channels[index];

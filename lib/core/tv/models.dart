@@ -38,8 +38,12 @@ class TvProgram {
   final String title;
   final DateTime? start;
   final DateTime? end;
+  /// 可选的多层节目单分组和子节目，当前页面只展示当前层，后续接入
+  /// 央视频节目单接口时无需改变 Provider 接口。
+  final String group;
+  final List<TvProgram> children;
 
-  const TvProgram({required this.title, this.start, this.end});
+  const TvProgram({required this.title, this.start, this.end, this.group = '', this.children = const []});
 }
 
 abstract interface class TvProvider {
