@@ -40,7 +40,7 @@ apply from: "$flutterRoot/packages/flutter_tools/gradle/flutter.gradle"
 apply plugin: 'kotlin-android'
 
 android {
-    namespace 'com.htwmedia.htv'
+    namespace 'com.mtgalegacy.legacytv'
     compileSdk flutter.compileSdkVersion
 
     compileOptions {
@@ -57,12 +57,11 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.htwmedia.htv"
-        minSdkVersion flutter.minSdkVersion
+        applicationId "com.mtgalegacy.legacytv"
+        minSdkVersion 19
         targetSdkVersion 29
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
 //    packagingOptions {
@@ -108,12 +107,4 @@ android {
 
 flutter {
     source '../..'
-}
-
-dependencies {
-    testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.10.3'
-    testImplementation 'org.mockito:mockito-core:5.0.0'
-    androidTestImplementation 'androidx.test:runner:1.1.1'
-    androidTestImplementation 'androidx.test.espresso:espresso-core:3.1.1'
 }

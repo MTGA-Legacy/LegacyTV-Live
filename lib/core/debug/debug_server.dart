@@ -1,0 +1,94 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf/shelf_io.dart' as shelf_io;
+import 'package:shelf_router/shelf_router.dart';
+
+import '../log/logger.dart';
+import '../player/tv_player_controller.dart';
+import '../tv/tv_store.dart';
+
+class DebugServer {
+  static const port = 10381;
+  final TvStore store;
+  final TvPlayerController player;
+  final _logger = LoggerStore.create('调试接口');
+  HttpServer? _server;
+
+  DebugServer({required this.store, required this.player});
+
+  String get url => 'http://${_server?.address.address ?? '0.0.0.0'}:$port';
+
+  Future<void> start() async {
+    if (_server != null) return;
+    final router = Router()
+      ..get('/', _index)
+      ..get('/api/debug', (_) => _json({
+            'apiVersion': 1,
+            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/tv'],
+          }))
+      ..get('/api/status', (_) => _json(_status()))
+      ..get('/api/debug/player', (_) => _json(_playerStatus()))
+      ..get('/api/debug/tv', (_) => _json(_tvStatus()))
+      ..get('/api/logs', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
+        return _json({'logs': LoggerStore.history(limit: limit)});
+      })
+      ..get('/api/logs.txt', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
+        return shelf.Response.ok(LoggerStore.lines(limit: limit).join('\n'), headers: {'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store'});
+      })
+      ..post('/api/logs/clear', (_) {
+        LoggerStore.clear();
+        return _json({'ok': true});
+      });
+    final handler = const shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(router.call);
+    _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
+    _logger.info('调试接口已启动 $url');
+  }
+
+  Future<shelf.Response> _index(shelf.Request request) async {
+    try {
+      return shelf.Response.ok(await rootBundle.loadString('assets/web/index.html'), headers: {'content-type': 'text/html; charset=utf-8'});
+    } catch (_) {
+      return shelf.Response.ok('LegacyTV Live debug server');
+    }
+  }
+
+  Map<String, dynamic> _status() => {
+        'app': 'LegacyTV Live',
+        'provider': store.provider.id,
+        'channel': store.current?.name,
+        'playerState': player.state.name,
+        'decoder': player.decoderMode,
+        'server': url,
+      };
+
+  Map<String, dynamic> _playerStatus() => {
+        ..._status(),
+        'nativeState': player.player.state.toString().split('.').last,
+        'currentUrl': player.currentUrl,
+        'videoRenderStart': player.rendered,
+        'resolution': {'width': player.resolution.width, 'height': player.resolution.height},
+        'aspectRatio': player.aspectRatio,
+        'dataSource': player.player.dataSource,
+      };
+
+  Map<String, dynamic> _tvStatus() => {
+        ..._status(),
+        'channelCount': store.channels.length,
+        'groups': store.groups,
+        'resolving': store.resolving,
+        'error': store.error,
+        'stream': store.stream?.url,
+      };
+
+  shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
+
+  Future<void> close() async {
+    await _server?.close(force: true);
+    _server = null;
+  }
+}

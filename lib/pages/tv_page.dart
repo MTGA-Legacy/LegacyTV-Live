@@ -1,0 +1,306 @@
+import 'dart:async';
+
+import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/log/logger.dart';
+import '../core/player/tv_player_controller.dart';
+import '../core/tv/models.dart';
+import '../core/tv/tv_store.dart';
+
+class TvPage extends StatefulWidget {
+  final TvStore tvStore;
+  final TvPlayerController player;
+
+  const TvPage({super.key, required this.tvStore, required this.player});
+
+  @override
+  State<TvPage> createState() => _TvPageState();
+}
+
+class _TvPageState extends State<TvPage> {
+  final _focusNode = FocusNode();
+  final _logger = LoggerStore.create('主界面');
+  bool _panelVisible = false;
+  int _panelIndex = 0;
+  String? _lastStreamUrl;
+  TvChannel? _lastChannel;
+  Timer? _hideInfoTimer;
+  bool _showInfo = true;
+
+  TvStore get store => widget.tvStore;
+  TvPlayerController get player => widget.player;
+
+  @override
+  void initState() {
+    super.initState();
+    store.addListener(_onStoreChanged);
+    player.addListener(_onPlayerChanged);
+    _focusNode.requestFocus();
+    unawaited(store.load());
+  }
+
+  void _onStoreChanged() {
+    final channel = store.current;
+    final stream = store.stream;
+    if (channel != null && channel != _lastChannel) {
+      _lastChannel = channel;
+      _showInfo = true;
+      _hideInfoTimer?.cancel();
+      _hideInfoTimer = Timer(const Duration(seconds: 4), () {
+        if (mounted) setState(() => _showInfo = false);
+      });
+    }
+    if (stream != null && stream.url != _lastStreamUrl) {
+      _lastStreamUrl = stream.url;
+      unawaited(player.play(stream));
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _onPlayerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _hideInfoTimer?.cancel();
+    store.removeListener(_onStoreChanged);
+    player.removeListener(_onPlayerChanged);
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  void _openPanel() {
+    if (store.channels.isEmpty) return;
+    final currentIndex = store.channels.indexOf(store.current ?? store.channels.first);
+    setState(() {
+      _panelIndex = currentIndex < 0 ? 0 : currentIndex;
+      _panelVisible = true;
+    });
+  }
+
+  void _selectPanelChannel() {
+    if (store.channels.isEmpty) return;
+    final index = _panelIndex.clamp(0, store.channels.length - 1).toInt();
+    final channel = store.channels[index];
+    setState(() => _panelVisible = false);
+    unawaited(store.select(channel));
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowUp) {
+      if (_panelVisible) {
+        setState(() => _panelIndex = (_panelIndex - 1 + store.channels.length) % store.channels.length);
+      } else {
+        unawaited(_switchChannel(-1));
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (_panelVisible) {
+        setState(() => _panelIndex = (_panelIndex + 1) % store.channels.length);
+      } else {
+        unawaited(_switchChannel(1));
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.select) {
+      if (_panelVisible) {
+        _selectPanelChannel();
+      } else {
+        _openPanel();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
+      if (_panelVisible) setState(() => _panelVisible = false);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.contextMenu || key == LogicalKeyboardKey.settings) {
+      _showAbout();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _switchChannel(int offset) async {
+    if (store.channels.isEmpty) return;
+    store.selectOffset(offset);
+  }
+
+  void _showAbout() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xff191919),
+        title: const Text('LegacyTV Live', style: TextStyle(color: Colors.white)),
+        content: const Text('央视频电视直播\n\n方向键换台 · OK 打开频道列表\n调试接口：本机 10381 端口', style: TextStyle(color: Colors.white70, height: 1.6)),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Focus(
+        autofocus: true,
+        focusNode: _focusNode,
+        onKeyEvent: _onKey,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _buildPlayer(),
+            _buildTopBar(),
+            if (_showInfo) _buildInfoBar(),
+            if (store.loading || store.resolving) _buildLoading(),
+            if (store.error != null && !store.loading) _buildError(),
+            _buildChannelPanel(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlayer() {
+    return Center(
+      child: AspectRatio(
+        aspectRatio: player.aspectRatio ?? 16 / 9,
+        child: FijkView(
+          player: player.player,
+          fit: FijkFit.contain,
+          color: Colors.black,
+          fs: false,
+          panelBuilder: (_, __, ___, ____, _____) => const SizedBox.shrink(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    final channel = store.current;
+    return Positioned(
+      top: 28,
+      left: 36,
+      right: 36,
+      child: Row(
+        children: [
+          Image.asset('assets/images/ltv-logo.png', width: 54, height: 54),
+          const SizedBox(width: 14),
+          const Text('LegacyTV Live', style: TextStyle(color: Colors.white, fontSize: 25, fontWeight: FontWeight.w600)),
+          const Spacer(),
+          Text(channel == null ? '正在连接央视频' : '${channel.channelNumber.toString().padLeft(2, '0')}  ${channel.name}', style: const TextStyle(color: Colors.white70, fontSize: 22)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInfoBar() {
+    final channel = store.current;
+    if (channel == null) return const SizedBox.shrink();
+    final now = store.programs.isEmpty ? '节目单暂不可用' : store.programs.first.title;
+    return Positioned(
+      left: 36,
+      bottom: 30,
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: Colors.black.withOpacity(.72), borderRadius: BorderRadius.circular(12)),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+          child: Row(children: [
+            Text(channel.name, style: const TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.w600)),
+            const SizedBox(width: 22),
+            Text(now, style: const TextStyle(color: Colors.white70, fontSize: 20)),
+            if (player.state == TvPlaybackState.playing) ...[
+              const SizedBox(width: 20),
+              const Icon(Icons.circle, color: Colors.greenAccent, size: 12),
+              const SizedBox(width: 8),
+              const Text('直播中', style: TextStyle(color: Colors.greenAccent, fontSize: 18)),
+            ],
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLoading() {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Center(
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: Colors.black.withOpacity(.62), borderRadius: BorderRadius.circular(14)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 30, vertical: 22),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white70)),
+                const SizedBox(width: 16),
+                Text(store.loading ? '正在加载频道' : '正在连接直播', style: const TextStyle(color: Colors.white, fontSize: 22)),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildError() {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 120,
+      child: Center(
+        child: Text('${store.error}\n按 OK 打开频道列表重试', textAlign: TextAlign.center, style: const TextStyle(color: Colors.orangeAccent, fontSize: 20, height: 1.5)),
+      ),
+    );
+  }
+
+  Widget _buildChannelPanel() {
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+      left: _panelVisible ? 0 : -410,
+      top: 0,
+      bottom: 0,
+      width: 410,
+      child: Material(
+        color: const Color(0xff111111).withOpacity(.96),
+        child: SafeArea(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Padding(padding: EdgeInsets.fromLTRB(28, 26, 20, 20), child: Text('频道', style: TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w600))),
+            Expanded(
+              child: ListView.builder(
+                itemCount: store.channels.length,
+                itemBuilder: (context, index) {
+                  final channel = store.channels[index];
+                  final selected = index == _panelIndex;
+                  final playing = channel.id == store.current?.id;
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 120),
+                    margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+                    decoration: BoxDecoration(color: selected ? Colors.white : Colors.transparent, borderRadius: BorderRadius.circular(9)),
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                      leading: Text(channel.channelNumber.toString().padLeft(2, '0'), style: TextStyle(color: selected ? Colors.black54 : Colors.white38, fontSize: 17)),
+                      title: Text(channel.name, style: TextStyle(color: selected ? Colors.black : Colors.white, fontSize: 20, fontWeight: playing ? FontWeight.w600 : FontWeight.normal)),
+                      trailing: playing ? Icon(Icons.play_arrow_rounded, color: selected ? Colors.black : Colors.lightBlueAccent) : null,
+                      onTap: () {
+                        setState(() => _panelIndex = index);
+                        _selectPanelChannel();
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+            const Padding(padding: EdgeInsets.fromLTRB(28, 12, 20, 24), child: Text('上下换台 · OK 确认 · 返回关闭', style: TextStyle(color: Colors.white38, fontSize: 16)),
+          ]),
+        ),
+      ),
+    );
+  }
+}
