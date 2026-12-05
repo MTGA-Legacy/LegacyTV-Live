@@ -78,7 +78,7 @@ class DebugServer {
         'playerState': player.state.name,
         'backgroundPaused': player.backgroundPaused || store.backgroundPaused,
         'decoder': player.decoderMode,
-        'quality': store.quality.key,
+        'quality': store.quality == TvQuality.high ? 'high' : 'standard',
         'autoRetry': store.autoRetry,
         'providerTitle': store.provider.title,
         'deepDiagnostics': deepDiagnosticsEnabled,

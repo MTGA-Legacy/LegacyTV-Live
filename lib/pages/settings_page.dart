@@ -175,7 +175,21 @@ class _SettingsPageState extends State<SettingsPage> {
                   const Text('上下选择 · OK 执行 · 返回关闭', style: TextStyle(color: Colors.white54, fontSize: 17)),
                 ],
               ),
-              if (_notice != null) Positioned(left: 0, right: 0, bottom: 30, child: Center(child: DecoratedBox(decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10)), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12), child: Text(_notice!, style: const TextStyle(color: Colors.black, fontSize: 18))))),
+              if (_notice != null)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 30,
+                  child: Center(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                        child: Text(_notice!, style: const TextStyle(color: Colors.black, fontSize: 18)),
+                      ),
+                    ),
+                  ),
+                ),
             ]),
           ),
         ),
