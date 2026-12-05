@@ -532,8 +532,9 @@ class TvStore extends ChangeNotifier {
 
   Future<void> _closeProviderInstance(TvProvider target) async {
     if (target is! TvProviderLifecycle) return;
+    final lifecycle = target as TvProviderLifecycle;
     try {
-      await target.close();
+      await lifecycle.close();
     } catch (error, stack) {
       _logger.warning('关闭 Provider 网络连接失败：${error.runtimeType}');
       _logger.debug(stack);
