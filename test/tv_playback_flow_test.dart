@@ -14,6 +14,7 @@ class _FakeProvider implements TvProvider {
   final Completer<List<TvProgram>> programs = Completer<List<TvProgram>>();
   final Completer<void> programsStarted = Completer<void>();
   int streamRequests = 0;
+  bool returnEmpty = false;
 
   @override
   String get id => 'test';
@@ -27,6 +28,7 @@ class _FakeProvider implements TvProvider {
   @override
   Future<TvStream?> resolveStream(TvChannel channel, {TvQuality quality = TvQuality.high}) async {
     streamRequests++;
+    if (returnEmpty) return null;
     return TvStream(
       url: 'https://live.example.test/stream-$streamRequests.m3u8',
       candidates: ['https://live.example.test/stream-$streamRequests.m3u8'],
@@ -88,20 +90,21 @@ void main() {
   test('最近成功请求不会跨清晰度复用', () async {
     final provider = _FakeProvider();
     final store = TvStore(provider: provider)
-      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3)
-      ..stream = const TvStream(
-        url: 'https://live.example.test/high.m3u8',
-        expiresAt: null,
-        quality: TvQuality.high,
-      );
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    const cachedStream = TvStream(
+      url: 'https://live.example.test/high.m3u8',
+      expiresAt: null,
+      quality: TvQuality.high,
+    );
     await TvPreferences.saveRecentRequest('test', 'cctv3', {
       'savedAt': DateTime.now().toIso8601String(),
-      'stream': store.stream!.toJson(),
+      'stream': cachedStream.toJson(),
     });
     TvPreferences.quality = TvQuality.standard;
+    provider.returnEmpty = true;
     await store.resolveCurrent();
-    expect(store.lastResolveResult, 'ok');
-    expect(store.stream?.quality, TvQuality.standard);
+    expect(store.lastResolveResult, 'empty');
+    expect(store.stream, isNull);
     store.dispose();
   });
 
