@@ -27,6 +27,9 @@ class SettingsPage extends StatelessWidget {
           _item('解码方式', '软件解码（IJK/FFmpeg）'),
           _item('当前画面', player.resolution == Size.zero ? '等待首帧' : '${player.resolution.width.toInt()} × ${player.resolution.height.toInt()}'),
           _item('播放状态', _stateLabel(player.state)),
+          _item('诊断', player.diagnosis),
+          _item('视频位置', '${player.currentPosition.inSeconds}s'),
+          _item('缓冲状态', player.buffering ? '缓冲中 (${player.bufferPercent}%)' : '正常'),
           const SizedBox(height: 28),
           const Text('调试', style: TextStyle(color: Colors.lightBlueAccent, fontSize: 18)),
           _item('局域网调试接口', '端口 10381'),
@@ -54,6 +57,8 @@ class SettingsPage extends StatelessWidget {
         return '连接中';
       case TvPlaybackState.playing:
         return '播放中';
+      case TvPlaybackState.completed:
+        return '已结束';
       case TvPlaybackState.error:
         return '播放失败';
       case TvPlaybackState.idle:

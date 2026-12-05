@@ -23,6 +23,10 @@ class TvStore extends ChangeNotifier {
   DateTime? _playbackBase;
   DateTime? _playbackStartedAt;
   bool _backgroundPaused = false;
+  DateTime? _lastResolveAt;
+  DateTime? _nextRefreshAt;
+  String? _lastResolveResult;
+  String? _lastResolveError;
 
   TvStore({required this.provider});
 
@@ -43,6 +47,10 @@ class TvStore extends ChangeNotifier {
   bool get isCatchup => stream?.catchup ?? false;
   DateTime? get playbackTime => stream?.playbackTime;
   DateTime? get playbackStartedAt => _playbackStartedAt;
+  DateTime? get lastResolveAt => _lastResolveAt;
+  DateTime? get nextRefreshAt => _nextRefreshAt;
+  String? get lastResolveResult => _lastResolveResult;
+  String? get lastResolveError => _lastResolveError;
 
   Future<void> load() async {
     loading = true;
@@ -103,6 +111,8 @@ class TvStore extends ChangeNotifier {
     final channel = current;
     if (channel == null) return;
     final generation = ++_resolveGeneration;
+    _lastResolveAt = DateTime.now();
+    _lastResolveError = null;
     resolving = true;
     error = null;
     notifyListeners();
@@ -112,12 +122,15 @@ class TvStore extends ChangeNotifier {
       if (nextStream != null && nextStream.url.isNotEmpty) {
         stream = nextStream;
         error = null;
+        _lastResolveResult = 'ok';
       } else if (stream == null || stream!.url.isEmpty) {
         error = '暂时无法获取 ${channel.name} 的直播地址';
+        _lastResolveResult = 'empty';
       } else {
         // 直播地址是短时令牌，刷新偶发失败时保留旧地址，避免界面瞬间变成
         // “无法获取地址”，也避免把正在播放的画面主动清掉。
         _logger.warning('${channel.name} 地址刷新失败，保留当前播放地址');
+        _lastResolveResult = 'kept_previous';
       }
       if (nextStream != null && (playbackTime == null || programs.isEmpty)) {
         programs = await provider.listPrograms(channel, DateTime.now());
@@ -126,6 +139,8 @@ class TvStore extends ChangeNotifier {
         _scheduleRefresh(channel, playbackTime);
       }
     } catch (e, st) {
+      _lastResolveResult = 'error';
+      _lastResolveError = '$e';
       if (stream == null || stream!.url.isEmpty) {
         error = '直播地址获取失败';
       } else {
@@ -143,8 +158,10 @@ class TvStore extends ChangeNotifier {
 
   void _scheduleRefresh(TvChannel channel, DateTime? playbackTime) {
     _refreshTimer?.cancel();
+    _nextRefreshAt = null;
     if (_backgroundPaused || stream?.source != 'bkliveinfo') return;
     final refreshDelay = playbackTime == null ? const Duration(seconds: 10) : const Duration(seconds: 30);
+    _nextRefreshAt = DateTime.now().add(refreshDelay);
     _refreshTimer = Timer(refreshDelay, () async {
       if (_backgroundPaused || current != channel) return;
       DateTime? nextPlayback;
@@ -163,6 +180,7 @@ class TvStore extends ChangeNotifier {
     _backgroundPaused = true;
     _refreshTimer?.cancel();
     _refreshTimer = null;
+    _nextRefreshAt = null;
     _resolveGeneration++;
   }
 
@@ -188,6 +206,7 @@ class TvStore extends ChangeNotifier {
   @override
   void dispose() {
     _refreshTimer?.cancel();
+    _nextRefreshAt = null;
     super.dispose();
   }
 }

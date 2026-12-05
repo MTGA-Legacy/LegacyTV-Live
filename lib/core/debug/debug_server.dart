@@ -27,10 +27,12 @@ class DebugServer {
       ..get('/', _index)
       ..get('/api/debug', (_) => _json({
             'apiVersion': 1,
-            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/tv'],
+            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/tv'],
           }))
       ..get('/api/status', (_) => _json(_status()))
       ..get('/api/debug/player', (_) => _json(_playerStatus()))
+      ..get('/api/debug/player/metrics', (_) => _json(_playerMetrics()))
+      ..get('/api/debug/diagnosis', (_) => _json(_diagnosis()))
       ..get('/api/debug/tv', (_) => _json(_tvStatus()))
       ..get('/api/logs', (request) {
         final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
@@ -70,12 +72,52 @@ class DebugServer {
   Map<String, dynamic> _playerStatus() => {
         ..._status(),
         'nativeState': player.player.state.toString().split('.').last,
-        'currentUrl': player.currentUrl,
-        'videoRenderStart': player.rendered,
+        'currentUrlHost': Uri.tryParse(player.currentUrl)?.host,
+        'videoRenderStart': player.videoRendered,
+        'audioRenderStart': player.audioRendered,
+        'completed': player.completed,
+        'buffering': player.buffering,
+        'bufferPercent': player.bufferPercent,
+        'currentPositionMs': player.currentPosition.inMilliseconds,
+        'bufferPositionMs': player.bufferPosition.inMilliseconds,
+        'positionAgeMs': player.positionAgeMs,
+        'videoStalled': player.videoStalled,
+        'diagnosis': player.diagnosis,
         'resolution': {'width': player.resolution.width, 'height': player.resolution.height},
         'aspectRatio': player.aspectRatio,
         'dataSource': player.player.dataSource,
       };
+
+  Map<String, dynamic> _playerMetrics() => {
+        ..._playerStatus(),
+        'lastNativeEvent': player.lastNativeEvent,
+        'errorMessage': player.errorMessage,
+      };
+
+  Map<String, dynamic> _diagnosis() {
+    final diagnosis = player.diagnosis;
+    final recommendation = switch (diagnosis) {
+      'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
+      'video_decode_stalled' => '音频仍在推进但视频位置停滞，优先检查软解负载、帧率和视频轨。',
+      'catchup_completed' => '回看流已到末尾，返回直播或重新选择节目。',
+      'player_error' => '播放器进入错误态，检查日志中的播放器错误并切换备用地址。',
+      _ => '暂未检测到明确故障。',
+    };
+    return {
+      'diagnosis': diagnosis,
+      'recommendation': recommendation,
+      'player': _playerMetrics(),
+      'tv': {
+        'channel': store.current?.name,
+        'catchup': store.isCatchup,
+        'streamSource': store.stream?.source,
+        'lastResolveAt': store.lastResolveAt?.toIso8601String(),
+        'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
+        'lastResolveResult': store.lastResolveResult,
+        'lastResolveError': store.lastResolveError,
+      },
+    };
+  }
 
   Map<String, dynamic> _tvStatus() => {
         ..._status(),
@@ -90,6 +132,10 @@ class DebugServer {
         'playbackTime': store.playbackTime?.toIso8601String(),
         'programCount': store.programs.length,
         'currentProgram': store.currentProgram?.title,
+        'lastResolveAt': store.lastResolveAt?.toIso8601String(),
+        'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
+        'lastResolveResult': store.lastResolveResult,
+        'lastResolveError': store.lastResolveError,
       };
 
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
