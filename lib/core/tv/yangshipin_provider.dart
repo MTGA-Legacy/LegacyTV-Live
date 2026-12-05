@@ -57,6 +57,9 @@ class YangshipinProvider implements TvProvider {
   YangshipinProvider({http.Client? client}) : _client = client ?? http.Client();
 
   @override
+  Future<void> close() async => _client.close();
+
+  @override
   String get id => 'yangshipin';
 
   @override

@@ -21,3 +21,5 @@ flutter build apk --release --split-per-abi --target-platform android-arm,androi
 ```
 
 构建产物分别适配 32 位和 64 位 Android 电视。真实央视频接口和首帧播放仍需在目标电视网络环境中验收。
+
+Actions 会使用固定 Release 签名，并用构建运行号生成递增 `versionCode`；构建验收同时检查 Android 4.4 所需的 v1/JAR 签名、包名和 ABI。覆盖安装仍要求旧包与新包使用同一 Release 签名。

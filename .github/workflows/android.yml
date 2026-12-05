@@ -2,9 +2,9 @@ name: Android build
 
 on:
   push:
-    branches: [main]
+    branches: [main, yangshipin-tv-rewrite]
   pull_request:
-    branches: [main]
+    branches: [main, yangshipin-tv-rewrite]
   workflow_dispatch:
 
 jobs:
@@ -115,6 +115,11 @@ jobs:
             certs_file="$(mktemp)"
             "$aapt" dump badging "$apk" > "$metadata_file"
             "$apksigner" verify --print-certs "$apk" > "$certs_file" 2>&1
+            # Android 4.4 依赖 APK v1/JAR 签名；同时保留 v2 供新系统校验。
+            signature_report="$(mktemp)"
+            "$apksigner" verify --verbose "$apk" > "$signature_report" 2>&1
+            grep -q 'Verified using v1 scheme (JAR signing): true' "$signature_report"
+            rm -f "$signature_report"
             metadata="$(sed -n '1p' "$metadata_file")"
             certificate="$(grep -Eo '[0-9A-Fa-f]{64}' "$certs_file" | sed -n '1p' || true)"
             echo "$metadata"

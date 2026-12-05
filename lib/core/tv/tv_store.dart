@@ -148,6 +148,7 @@ class TvStore extends ChangeNotifier {
     if (_disposed) return;
     final next = registry[id];
     if (next == null || next.id == provider.id) return;
+    final previous = provider;
     _refreshTimer?.cancel();
     _resolveGeneration++;
     _programRefreshKey = null;
@@ -162,6 +163,7 @@ class TvStore extends ChangeNotifier {
     selectedProgram = null;
     _playbackBase = null;
     _playbackStartedAt = null;
+    await _closeProviderInstance(previous);
     await load();
   }
 
@@ -498,12 +500,43 @@ class TvStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _resolveGeneration++;
     _loadGeneration++;
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
+    unawaited(_closeProvider());
     super.dispose();
+  }
+
+  /// 退出应用时等待 Provider 关闭连接池；同步 [dispose] 仍保留给页面和
+  /// 测试使用，避免把异步资源释放强塞进 ChangeNotifier 的同步接口。
+  Future<void> close() async {
+    if (_disposed) return;
+    _disposed = true;
+    _resolveGeneration++;
+    _loadGeneration++;
+    _refreshTimer?.cancel();
+    _nextRefreshAt = null;
+    try {
+      await provider.close();
+    } finally {
+      super.dispose();
+    }
+  }
+
+  Future<void> _closeProvider() async {
+    await _closeProviderInstance(provider);
+  }
+
+  Future<void> _closeProviderInstance(TvProvider target) async {
+    try {
+      await target.close();
+    } catch (error, stack) {
+      _logger.warning('关闭 Provider 网络连接失败：${error.runtimeType}');
+      _logger.debug(stack);
+    }
   }
 
   void _notifyListeners() {

@@ -98,7 +98,7 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
     await widget.player.disposePlayer();
     await widget.debug.close();
     await widget.hlsProxy.close();
-    widget.store.dispose();
+    await widget.store.close();
   }
 
   @override

@@ -85,9 +85,9 @@ class TvPlayerController extends ChangeNotifier {
     return DateTime.now().difference(changedAt).inMilliseconds;
   }
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
-  /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；同时保留
-  /// 帧率诊断作为更底层证据，两个信号都由调试接口公开。
-  bool get audioVideoStalled => audioRendered && videoStalled && !buffering;
+  /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；因此同时
+  /// 使用位置停滞和原生视频输出帧率停滞两个信号。
+  bool get audioVideoStalled => audioRendered && videoRendered && (videoStalled || videoOutputStalled) && !buffering;
   bool get videoMetricsSupported => _videoMetricsSupported;
   bool get videoOutputStalled =>
       _videoMetricsSupported &&
@@ -154,8 +154,12 @@ class TvPlayerController extends ChangeNotifier {
       // 不能要求先出现一次正值，否则“有声无画”永远不会被识别。
       _videoMetricsSupported =
           _videoMetricsSupported || metrics.containsKey('videoOutputFps') || metrics.containsKey('videoDecodeFps');
-      final noVideoFrames =
-          _videoMetricsSupported && videoRendered && videoDecodeFps <= 0 && videoOutputFps <= 0 && !buffering && (positionAgeMs ?? 0) >= 3000;
+      final noVideoFrames = _videoMetricsSupported &&
+          videoRendered &&
+          videoDecodeFps <= 0 &&
+          videoOutputFps <= 0 &&
+          !buffering &&
+          (positionAgeMs ?? 0) >= 3000;
       if (noVideoFrames) {
         _zeroVideoFpsSince ??= DateTime.now();
       } else {
