@@ -107,6 +107,7 @@ class DebugServer {
       'bufferPositionMs': player.bufferPosition.inMilliseconds,
       'positionAgeMs': player.positionAgeMs,
       'videoStalled': player.videoStalled,
+      'liveStreamEnded': player.liveStreamEnded,
       'diagnosis': player.diagnosis,
     };
   }
@@ -128,6 +129,7 @@ class DebugServer {
       'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
       'video_decode_stalled' => '音频仍在推进但视频位置停滞，优先检查软解负载、帧率和视频轨。',
       'catchup_completed' => '回看流已到末尾，返回直播或重新选择节目。',
+      'live_stream_ended' => '直播流意外结束，播放器正在重新连接；若持续出现请检查 CDN 候选和网络。',
       'player_error' => '播放器进入错误态，检查日志中的播放器错误并切换备用地址。',
       _ => '暂未检测到明确故障。',
     };
@@ -171,6 +173,7 @@ class DebugServer {
         'lastResolveResult': store.lastResolveResult,
         'lastResolveError': deepDiagnosticsEnabled ? store.lastResolveError : null,
         'lastResolveDurationMs': store.lastResolveDurationMs,
+        'recentRequest': store.recentRequest,
       };
 
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});

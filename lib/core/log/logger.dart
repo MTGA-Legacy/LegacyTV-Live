@@ -49,11 +49,17 @@ class LoggerStore {
     _history.add({
       'time': DateTime.now().toIso8601String(),
       'level': level,
-      'message': '$message',
-      if (error != null) 'exception': '$error',
+      'message': _sanitize(message),
+      if (error != null && deepDiagnosticsEnabled) 'exception': _sanitize(error),
       if (stack != null && deepDiagnosticsEnabled) 'stack': '$stack',
     });
     if (_history.length > maxEntries) _history.removeRange(0, _history.length - maxEntries);
+  }
+
+  static String _sanitize(Object? value) {
+    final text = '$value';
+    if (deepDiagnosticsEnabled) return text;
+    return text.replaceAll(RegExp(r'https?://[^\s]+'), '[url]');
   }
 
   static List<Map<String, dynamic>> history({int limit = 200}) {

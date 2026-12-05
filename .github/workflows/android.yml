@@ -28,6 +28,10 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - name: Static analysis
+        run: flutter analyze
+      - name: Unit tests
+        run: flutter test
       - name: Build compressed Release APKs
         env:
           DEEP_DIAGNOSTICS: ${{ inputs.deep_diagnostics || 'false' }}
@@ -45,6 +49,10 @@ jobs:
           cp "$arm64_source" "$output_dir/LegacyTV-Live-arm64.apk"
           if unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/arm64-v8a/'; then
             echo 'arm32 APK unexpectedly contains arm64-v8a libraries' >&2
+            exit 1
+          fi
+          if unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/armeabi-v7a/'; then
+            echo 'arm64 APK unexpectedly contains armeabi-v7a libraries' >&2
             exit 1
           fi
           unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/armeabi-v7a/libijkplayer.so'

@@ -77,6 +77,30 @@ class TvStream {
     this.encrypted = false,
     this.source = '',
   });
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        'headers': headers,
+        'expiresAt': expiresAt?.toIso8601String(),
+        'candidates': candidates,
+        'playbackTime': playbackTime?.toIso8601String(),
+        'catchup': catchup,
+        'encrypted': encrypted,
+        'source': source,
+      };
+
+  factory TvStream.fromJson(Map<String, dynamic> json) => TvStream(
+        url: '${json['url'] ?? ''}',
+        headers: json['headers'] is Map
+            ? (json['headers'] as Map).map((key, value) => MapEntry('$key', '$value'))
+            : const {},
+        expiresAt: DateTime.tryParse('${json['expiresAt'] ?? ''}'),
+        candidates: json['candidates'] is List ? (json['candidates'] as List).whereType<String>().toList(growable: false) : const [],
+        playbackTime: DateTime.tryParse('${json['playbackTime'] ?? ''}'),
+        catchup: json['catchup'] == true,
+        encrypted: json['encrypted'] == true,
+        source: '${json['source'] ?? ''}',
+      );
 }
 
 class TvProgram {

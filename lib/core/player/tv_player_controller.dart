@@ -33,6 +33,8 @@ class TvPlayerController extends ChangeNotifier {
   bool _wasPlayingBeforePause = false;
   bool _completionRecoveryInFlight = false;
   bool _completionReported = false;
+  bool _liveStreamEnded = false;
+  bool _bufferingState = false;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
   String? _lastNativeEvent;
@@ -49,11 +51,12 @@ class TvPlayerController extends ChangeNotifier {
   Duration get currentPosition => player.currentPos;
   Duration get bufferPosition => player.bufferPos;
   int get bufferPercent => player.bufferPercent;
-  bool get buffering => player.isBuffering;
+  bool get buffering => player.isBuffering || _bufferingState;
   bool get audioRendered => player.value.audioRenderStart;
   bool get videoRendered => player.value.videoRenderStart;
   bool get completed => player.value.completed || player.state == FijkState.completed;
   String? get lastNativeEvent => _lastNativeEvent;
+  bool get liveStreamEnded => _liveStreamEnded;
   int? get positionAgeMs {
     final changedAt = _lastPositionChangedAt;
     if (changedAt == null) return null;
@@ -62,6 +65,7 @@ class TvPlayerController extends ChangeNotifier {
   bool get videoStalled => state == TvPlaybackState.playing && audioRendered && videoRendered && (_activeStream?.catchup == true || currentPosition > Duration.zero) && positionAgeMs != null && positionAgeMs! >= 3000;
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
+    if (_liveStreamEnded) return 'live_stream_ended';
     if (videoStalled && buffering) return 'network_buffering';
     if (videoStalled) return 'video_decode_stalled';
     if (state == TvPlaybackState.error) return 'player_error';
@@ -75,7 +79,9 @@ class TvPlayerController extends ChangeNotifier {
     player.addListener(_onPlayerChanged);
     _positionSubscription = player.onCurrentPosUpdate.listen(_onPositionUpdate);
     _bufferStateSubscription = player.onBufferStateUpdate.listen((buffering) {
+      _bufferingState = buffering;
       DiagnosticsStore.record('buffer_state', {'buffering': buffering});
+      if (!_disposed && !_backgroundPaused) notifyListeners();
     });
     _bufferPercentSubscription = player.onBufferPercentUpdate.listen((percent) {
       DiagnosticsStore.record('buffer_percent', {'percent': percent});
@@ -111,6 +117,8 @@ class TvPlayerController extends ChangeNotifier {
     currentUrl = _candidateAt(stream, 0);
     _completionRecoveryInFlight = false;
     _completionReported = false;
+    _liveStreamEnded = false;
+    _bufferingState = false;
     _lastPosition = Duration.zero;
     _lastPositionChangedAt = DateTime.now();
     _lastNativeEvent = 'prepare';
@@ -212,6 +220,7 @@ class TvPlayerController extends ChangeNotifier {
     }
     if (value.videoRenderStart && !rendered) {
       rendered = true;
+      _liveStreamEnded = false;
       _watchdog?.cancel();
       state = TvPlaybackState.playing;
       _logger.info('首帧已渲染');
@@ -238,7 +247,10 @@ class TvPlayerController extends ChangeNotifier {
         notifyListeners();
       } else if (!_completionRecoveryInFlight) {
         _completionRecoveryInFlight = true;
+        _liveStreamEnded = true;
         _logger.warning('直播流意外结束，准备重新连接');
+        DiagnosticsStore.record('live_stream_ended', {'positionMs': player.currentPos.inMilliseconds});
+        notifyListeners();
         unawaited(_recoverCompletedLive());
       }
     }
@@ -250,6 +262,9 @@ class TvPlayerController extends ChangeNotifier {
     final stream = _activeStream;
     if (stream == null || _disposed || _backgroundPaused) return;
     try {
+      state = TvPlaybackState.loading;
+      rendered = false;
+      notifyListeners();
       await _prepareCandidate(stream, generation);
     } catch (error, stack) {
       if (generation == _generation) await _tryNextCandidate(generation, '直播流结束后恢复失败', error, stack);
@@ -272,7 +287,7 @@ class TvPlayerController extends ChangeNotifier {
     _backgroundPaused = true;
     _generation++;
     _watchdog?.cancel();
-    _wasPlayingBeforePause = player.isPlayable() && player.state == FijkState.started;
+    _wasPlayingBeforePause = player.isPlayable() && (player.state == FijkState.started || player.state == FijkState.prepared);
     if (player.isPlayable()) {
       try {
         await player.pause();
@@ -288,7 +303,7 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> resumeFromBackground() async {
     if (_disposed || !_backgroundPaused) return;
     _backgroundPaused = false;
-    if (_wasPlayingBeforePause && player.state == FijkState.paused) {
+    if (_wasPlayingBeforePause && (player.state == FijkState.paused || player.state == FijkState.prepared)) {
       try {
         await player.start();
       } catch (error, stack) {

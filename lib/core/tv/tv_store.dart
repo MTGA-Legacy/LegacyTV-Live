@@ -28,9 +28,12 @@ class TvStore extends ChangeNotifier {
   bool _backgroundPaused = false;
   DateTime? _lastResolveAt;
   DateTime? _nextRefreshAt;
+  DateTime? _programsLoadedAt;
+  String? _programRefreshKey;
   String? _lastResolveResult;
   String? _lastResolveError;
   int? _lastResolveDurationMs;
+  bool _replayAfterResume = false;
 
   TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
 
@@ -59,6 +62,27 @@ class TvStore extends ChangeNotifier {
   String? get lastResolveResult => _lastResolveResult;
   String? get lastResolveError => _lastResolveError;
   int? get lastResolveDurationMs => _lastResolveDurationMs;
+  bool get replayAfterResume => _replayAfterResume;
+  Map<String, dynamic>? get recentRequest {
+    final channel = current;
+    if (channel == null) return null;
+    final payload = TvPreferences.recentRequest(provider.id, channel.id);
+    if (payload == null) return null;
+    final streamPayload = payload['stream'];
+    if (streamPayload is! Map) return {'savedAt': payload['savedAt']};
+    final stream = Map<String, dynamic>.from(streamPayload);
+    final url = Uri.tryParse('${stream['url'] ?? ''}');
+    return {
+      'savedAt': payload['savedAt'],
+      'source': stream['source'],
+      'host': url?.host,
+      'candidateCount': stream['candidates'] is List ? (stream['candidates'] as List).length : 0,
+      'catchup': stream['catchup'] == true,
+      'expiresAt': stream['expiresAt'],
+    };
+  }
+
+  bool get _programsNeedRefresh => programs.isEmpty || _programsLoadedAt == null || DateTime.now().difference(_programsLoadedAt!) >= const Duration(minutes: 5);
 
   Future<void> load() async {
     loading = true;
@@ -67,12 +91,22 @@ class TvStore extends ChangeNotifier {
     try {
       channels = await provider.listChannels();
       if (channels.isEmpty) throw StateError('频道目录为空');
+      await TvPreferences.saveChannels(provider.id, channels.map((channel) => channel.toJson()).toList(growable: false));
       final saved = TvPreferences.lastChannel;
       current = channels.firstWhere((e) => e.channelNumber == saved, orElse: () => channels.first);
       await resolveCurrent();
     } catch (e, st) {
-      error = '频道目录加载失败';
-      _logger.error(error, e, st);
+      final cached = _cachedChannels();
+      if (cached.isNotEmpty) {
+        channels = cached;
+        final saved = TvPreferences.lastChannel;
+        current = channels.firstWhere((e) => e.channelNumber == saved, orElse: () => channels.first);
+        _logger.warning('频道目录请求失败，使用本地缓存');
+        await resolveCurrent();
+      } else {
+        error = '频道目录加载失败';
+        _logger.error(error, e, st);
+      }
     } finally {
       loading = false;
       notifyListeners();
@@ -86,6 +120,7 @@ class TvStore extends ChangeNotifier {
     TvPreferences.lastChannel = channel.channelNumber;
     stream = null;
     programs = const [];
+    _programsLoadedAt = null;
     selectedProgram = null;
     notifyListeners();
     await resolveCurrent();
@@ -101,6 +136,7 @@ class TvStore extends ChangeNotifier {
     current = null;
     stream = null;
     programs = const [];
+    _programsLoadedAt = null;
     selectedProgram = null;
     await load();
   }
@@ -176,9 +212,21 @@ class TvStore extends ChangeNotifier {
           'candidateCount': nextStream.candidates.length,
           'catchup': nextStream.catchup,
         });
+        unawaited(TvPreferences.saveRecentRequest(provider.id, channel.id, {
+          'savedAt': DateTime.now().toIso8601String(),
+          'stream': nextStream.toJson(),
+        }));
       } else if (stream == null || stream!.url.isEmpty) {
-        error = '暂时无法获取 ${channel.name} 的直播地址';
-        _lastResolveResult = 'empty';
+        final cached = playbackTime == null ? _recentStream(channel) : null;
+        if (cached != null) {
+          stream = cached;
+          error = null;
+          _lastResolveResult = 'cached';
+          _logger.warning('${channel.name} 地址获取为空，使用最近成功请求缓存');
+        } else {
+          error = '暂时无法获取 ${channel.name} 的直播地址';
+          _lastResolveResult = 'empty';
+        }
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
         DiagnosticsStore.record('resolve', {
           'channel': channel.name,
@@ -192,7 +240,7 @@ class TvStore extends ChangeNotifier {
         _lastResolveResult = 'kept_previous';
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
-      if (nextStream != null && (playbackTime == null || programs.isEmpty)) {
+      if ((nextStream != null || stream != null) && _programsNeedRefresh) {
         programs = await _loadPrograms(channel);
       }
       if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
@@ -203,7 +251,15 @@ class TvStore extends ChangeNotifier {
       _lastResolveError = '$e';
       _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       if (stream == null || stream!.url.isEmpty) {
-        error = '直播地址获取失败';
+        final cached = playbackTime == null ? _recentStream(channel) : null;
+        if (cached != null) {
+          stream = cached;
+          error = null;
+          _lastResolveResult = 'cached';
+          _logger.warning('${channel.name} 地址请求失败，使用最近成功请求缓存');
+        } else {
+          error = '直播地址获取失败';
+        }
       } else {
         _logger.warning('${channel.name} 地址刷新异常，继续使用当前播放地址：$e');
       }
@@ -212,38 +268,106 @@ class TvStore extends ChangeNotifier {
         _scheduleRefresh(channel, playbackTime);
       }
     } finally {
-      resolving = false;
-      notifyListeners();
+      if (generation == _resolveGeneration) {
+        resolving = false;
+        notifyListeners();
+      }
     }
   }
 
   Future<List<TvProgram>> _loadPrograms(TvChannel channel) async {
     final date = DateTime.now();
     final cached = TvPreferences.cachedPrograms(provider.id, channel.id, date);
+    List<TvProgram> stalePrograms = const [];
     if (cached != null) {
       try {
         final payload = jsonDecode(cached);
         if (payload is Map) {
+          final items = payload['programs'];
+          if (items is List) {
+            stalePrograms = items.whereType<Map>().map((item) => TvProgram.fromJson(Map<String, dynamic>.from(item))).toList(growable: false);
+          }
           final savedAt = DateTime.tryParse('${payload['savedAt'] ?? ''}');
           if (savedAt != null && DateTime.now().difference(savedAt) < const Duration(minutes: 5)) {
-            final items = payload['programs'];
-            if (items is List) return items.whereType<Map>().map((item) => TvProgram.fromJson(Map<String, dynamic>.from(item))).toList(growable: false);
+            if (items is List) {
+              _programsLoadedAt = DateTime.now();
+              return items.whereType<Map>().map((item) => TvProgram.fromJson(Map<String, dynamic>.from(item))).toList(growable: false);
+            }
           }
         }
       } catch (_) {
         // 损坏缓存直接回源请求。
       }
     }
-    final programs = await provider.listPrograms(channel, date);
-    await TvPreferences.savePrograms(provider.id, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
-    return programs;
+    if (stalePrograms.isNotEmpty) {
+      // 先显示旧节目单，过期数据在后台刷新；这样网络波动不会让电视页
+      // 瞬间变成空白，也不会阻塞直播首帧。
+      _programsLoadedAt = DateTime.now();
+      unawaited(_refreshPrograms(channel, date, stalePrograms));
+      return stalePrograms;
+    }
+    return _refreshPrograms(channel, date, const []);
+  }
+
+  Future<List<TvProgram>> _refreshPrograms(TvChannel channel, DateTime date, List<TvProgram> stalePrograms) async {
+    final refreshKey = '${provider.id}:${channel.id}';
+    if (_programRefreshKey == refreshKey) return stalePrograms;
+    _programRefreshKey = refreshKey;
+    try {
+      final programs = await provider.listPrograms(channel, date);
+      if (programs.isNotEmpty) {
+        await TvPreferences.savePrograms(provider.id, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
+        if (current?.id == channel.id) {
+          this.programs = programs;
+          _programsLoadedAt = DateTime.now();
+          notifyListeners();
+        }
+        return programs;
+      }
+      if (stalePrograms.isNotEmpty) _logger.warning('${channel.name} 节目单请求为空，保留过期缓存');
+      return stalePrograms;
+    } catch (error, stack) {
+      if (stalePrograms.isNotEmpty) {
+        _logger.warning('${channel.name} 节目单请求失败，保留过期缓存：$error');
+        return stalePrograms;
+      }
+      _logger.error('${channel.name} 节目单加载失败', error, stack);
+      return const [];
+    } finally {
+      if (_programRefreshKey == refreshKey) _programRefreshKey = null;
+    }
+  }
+
+  List<TvChannel> _cachedChannels() {
+    final value = TvPreferences.cachedChannels(provider.id);
+    if (value == null) return const [];
+    try {
+      final payload = jsonDecode(value);
+      if (payload is! List) return const [];
+      return payload.whereType<Map>().map((item) => TvChannel.fromJson(Map<String, dynamic>.from(item))).where((channel) => channel.id.isNotEmpty).toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  TvStream? _recentStream(TvChannel channel) {
+    final payload = TvPreferences.recentRequest(provider.id, channel.id);
+    if (payload == null) return null;
+    final savedAt = DateTime.tryParse('${payload['savedAt'] ?? ''}');
+    final streamPayload = payload['stream'];
+    if (savedAt == null || streamPayload is! Map || DateTime.now().difference(savedAt) > const Duration(seconds: 45)) return null;
+    final cached = TvStream.fromJson(Map<String, dynamic>.from(streamPayload));
+    if (cached.url.isEmpty || (cached.expiresAt != null && !DateTime.now().isBefore(cached.expiresAt!))) return null;
+    return cached;
   }
 
   void _scheduleRefresh(TvChannel channel, DateTime? playbackTime) {
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
-    if (_backgroundPaused || stream?.source != 'bkliveinfo') return;
-    final refreshDelay = playbackTime == null ? const Duration(seconds: 10) : const Duration(seconds: 30);
+    if (_backgroundPaused) return;
+    // BK 地址令牌很短，旧接口地址寿命更长但也需要周期性刷新。
+    // 直播保持 10 秒刷新，回看和旧接口使用 30 秒，避免回到旧版每 8 秒重启。
+    final refreshDelay = playbackTime == null && stream?.source == 'bkliveinfo' ? const Duration(seconds: 10) : const Duration(seconds: 30);
     _nextRefreshAt = DateTime.now().add(refreshDelay);
     _refreshTimer = Timer(refreshDelay, () async {
       if (_backgroundPaused || current != channel) return;
@@ -274,10 +398,15 @@ class TvStore extends ChangeNotifier {
     final base = _playbackBase;
     final started = _playbackStartedAt;
     final playback = base == null ? null : base.add(DateTime.now().difference(started ?? DateTime.now()));
+    _replayAfterResume = true;
     if (current != null) unawaited(resolveCurrent(playbackTime: playback));
   }
 
   bool get backgroundPaused => _backgroundPaused;
+
+  void consumeReplayAfterResume() {
+    _replayAfterResume = false;
+  }
 
   void selectOffset(int offset) {
     if (channels.isEmpty || current == null) return;

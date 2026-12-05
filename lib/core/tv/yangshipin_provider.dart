@@ -8,6 +8,7 @@ import 'package:encrypt/encrypt.dart' as encrypt;
 import 'package:http/http.dart' as http;
 
 import '../log/logger.dart';
+import '../debug/diagnostics.dart';
 import 'models.dart';
 
 /// 央视频电视直播适配器。
@@ -80,6 +81,7 @@ class YangshipinProvider implements TvProvider {
   }
 
   Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup, required TvQuality quality}) async {
+    final requestStartedAt = DateTime.now();
     try {
       final key = _createBkCKey(channel.cnlid, DateTime.now().millisecondsSinceEpoch ~/ 1000);
       final values = <String, String>{
@@ -131,11 +133,13 @@ class YangshipinProvider implements TvProvider {
         'Referer': 'https://live.cctv.cn/',
       }).timeout(const Duration(seconds: 15));
       if (response.statusCode != 200) {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'http_error');
         _logger.warning('${channel.name} bkliveinfo HTTP ${response.statusCode}');
         return null;
       }
       final payload = jsonDecode(utf8.decode(response.bodyBytes));
       if (payload is! Map || '${payload['iretcode'] ?? ''}' != '0') {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'rejected');
         _logger.warning('${channel.name} bkliveinfo 拒绝解析（iretcode=${payload is Map ? payload['iretcode'] : 'invalid'}）');
         return null;
       }
@@ -157,9 +161,11 @@ class YangshipinProvider implements TvProvider {
       final unique = urls.where(_isAllowedPlaybackUrl).toSet().toList();
       unique.sort((a, b) => _bkUrlScore(a).compareTo(_bkUrlScore(b)));
       if (unique.isEmpty) {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'empty', 0);
         _logger.warning('${channel.name} bkliveinfo 没有返回可用播放地址');
         return null;
       }
+      _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'ok', unique.length);
       _logger.info('${channel.name} bkliveinfo 已获取 ${unique.length} 个地址${catchup ? '（回看）' : '（时移直播）'}');
       return TvStream(
         url: unique.first,
@@ -171,6 +177,7 @@ class YangshipinProvider implements TvProvider {
         source: 'bkliveinfo',
       );
     } catch (error, stack) {
+      _recordHttp('bkliveinfo', null, requestStartedAt, 'exception');
       _logger.error('${channel.name} bkliveinfo 请求异常', error, stack);
       return null;
     }
@@ -179,6 +186,7 @@ class YangshipinProvider implements TvProvider {
   Future<TvStream?> _resolveLegacyStream(TvChannel channel) async {
     for (var attempt = 1; attempt <= 1; attempt++) {
       final guid = _guid;
+      final requestStartedAt = DateTime.now();
       try {
         final auth = await _authenticate(channel, guid);
         if (auth == null) {
@@ -209,6 +217,7 @@ class YangshipinProvider implements TvProvider {
             .post(Uri.parse(_liveInfoUri), headers: headers, body: jsonEncode(request))
             .timeout(const Duration(seconds: 15));
         if (response.statusCode != 200) {
+          _recordHttp('get_live_info', response.statusCode, requestStartedAt, 'http_error');
           _logger.warning('${channel.name} get_live_info HTTP ${response.statusCode}（第 $attempt 次）');
           continue;
         }
@@ -222,11 +231,14 @@ class YangshipinProvider implements TvProvider {
           return null;
         }
         if (url.isNotEmpty && code == '0') {
+          _recordHttp('get_live_info', response.statusCode, requestStartedAt, 'ok', 1);
           _logger.info('${channel.name} 已获取直播地址');
           return TvStream(url: url, headers: const {'Referer': _referer});
         }
+        _recordHttp('get_live_info', response.statusCode, requestStartedAt, 'rejected');
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');
       } catch (error, stack) {
+        _recordHttp('get_live_info', null, requestStartedAt, 'exception');
         _logger.error('${channel.name} 请求异常（第 $attempt 次）', error, stack);
       }
     }
@@ -373,6 +385,7 @@ class YangshipinProvider implements TvProvider {
   }
 
   Future<_AuthResult?> _authenticate(TvChannel channel, String guid) async {
+    final requestStartedAt = DateTime.now();
     final values = <String, dynamic>{
       'pid': channel.livePidOrCnlid,
       'guid': guid,
@@ -384,6 +397,7 @@ class YangshipinProvider implements TvProvider {
         .post(Uri.parse(_authUri), headers: _headers(guid, null), body: _form(values))
         .timeout(const Duration(seconds: 15));
     if (response.statusCode != 200) {
+      _recordHttp('auth', response.statusCode, requestStartedAt, 'http_error');
       _logger.warning('${channel.name} auth HTTP ${response.statusCode}');
       return null;
     }
@@ -391,11 +405,16 @@ class YangshipinProvider implements TvProvider {
     final data = json is Map ? json['data'] : null;
     final token = data is Map ? '${data['token'] ?? ''}'.trim() : '';
     final timestamp = data is Map ? '${data['ts'] ?? ''}'.trim() : '';
-    if (token.isEmpty || timestamp.isEmpty) return null;
+    if (token.isEmpty || timestamp.isEmpty) {
+      _recordHttp('auth', response.statusCode, requestStartedAt, 'rejected');
+      return null;
+    }
+    _recordHttp('auth', response.statusCode, requestStartedAt, 'ok');
     return _AuthResult(token, timestamp);
   }
 
   Future<String?> _openToken(String guid) async {
+    final requestStartedAt = DateTime.now();
     final cached = _sdkToken;
     if (cached != null && _sdkTokenExpiresAt != null && DateTime.now().isBefore(_sdkTokenExpiresAt!)) return cached;
     final ts = DateTime.now().millisecondsSinceEpoch;
@@ -413,6 +432,7 @@ class YangshipinProvider implements TvProvider {
         .get(Uri.parse(_openTokenUri).replace(queryParameters: query), headers: _headers(guid, null))
         .timeout(const Duration(seconds: 15));
     if (response.statusCode != 200) {
+      _recordHttp('open_token', response.statusCode, requestStartedAt, 'http_error');
       _logger.warning('OpenAPI token HTTP ${response.statusCode}');
       return null;
     }
@@ -420,7 +440,11 @@ class YangshipinProvider implements TvProvider {
     final data = json is Map ? json['data'] : null;
     final token = data is Map ? '${data['token'] ?? ''}'.trim() : '';
     final expire = data is Map ? int.tryParse('${data['expire'] ?? 0}') ?? 0 : 0;
-    if (token.isEmpty) return null;
+    if (token.isEmpty) {
+      _recordHttp('open_token', response.statusCode, requestStartedAt, 'rejected');
+      return null;
+    }
+    _recordHttp('open_token', response.statusCode, requestStartedAt, 'ok');
     _sdkToken = token;
     _sdkTokenExpiresAt = DateTime.now().add(Duration(milliseconds: math.max(expire, 60000) - 5000));
     return token;
@@ -521,21 +545,35 @@ class YangshipinProvider implements TvProvider {
         '${localDate.month.toString().padLeft(2, '0')}'
         '${localDate.day.toString().padLeft(2, '0')}';
     final uri = Uri.parse('$_programUri/$pid/$day');
+    final requestStartedAt = DateTime.now();
     try {
       final response = await _client
           .get(uri, headers: _headers(_guid, null))
           .timeout(const Duration(seconds: 12));
       if (response.statusCode != 200) {
+        _recordHttp('program', response.statusCode, requestStartedAt, 'http_error');
         _logger.warning('${channel.name} 节目单 HTTP ${response.statusCode}');
         return const [];
       }
       final programs = _parsePrograms(response.bodyBytes, channel.group);
+      _recordHttp('program', response.statusCode, requestStartedAt, programs.isEmpty ? 'empty' : 'ok', programs.length);
       _logger.info('${channel.name} 节目单已加载 ${programs.length} 项');
       return programs;
     } catch (error, stack) {
+      _recordHttp('program', null, requestStartedAt, 'exception');
       _logger.error('${channel.name} 节目单请求异常', error, stack);
       return const [];
     }
+  }
+
+  void _recordHttp(String endpoint, int? statusCode, DateTime startedAt, String parseResult, [int? candidateCount]) {
+    DiagnosticsStore.record('http_request', {
+      'endpoint': endpoint,
+      'statusCode': statusCode,
+      'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
+      'parseResult': parseResult,
+      if (candidateCount != null) 'candidateCount': candidateCount,
+    });
   }
 
   List<TvProgram> _parsePrograms(List<int> bytes, String group) {

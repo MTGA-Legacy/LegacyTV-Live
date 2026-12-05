@@ -65,10 +65,13 @@ class _TvPageState extends State<TvPage> {
     }
     // 频道切换或进入回看时，Store 会先清空 stream；下一个地址必须重新建播。
     if (stream == null) _lastStreamUrl = null;
-    if (stream != null && stream.url != _lastStreamUrl) {
-      final shouldRestart = _lastStreamUrl == null || player.state != TvPlaybackState.playing || channelChanged;
+    if (stream != null && !store.resolving) {
+      final shouldRestart = _lastStreamUrl == null || stream.url != _lastStreamUrl || player.state != TvPlaybackState.playing || channelChanged || store.replayAfterResume;
       _lastStreamUrl = stream.url;
-      if (shouldRestart) unawaited(player.play(stream));
+      if (shouldRestart) {
+        store.consumeReplayAfterResume();
+        unawaited(player.play(stream));
+      }
     }
     if (mounted) setState(() {});
   }
