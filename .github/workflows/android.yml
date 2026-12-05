@@ -56,9 +56,10 @@ jobs:
         env:
           DEEP_DIAGNOSTICS: ${{ inputs.deep_diagnostics || 'false' }}
         run: |
-          # GITHUB_RUN_NUMBER 在同一工作流内单调递增；700000 保证高于旧版
-          # versionCode=700，并保留足够空间给后续构建。
-          BUILD_NUMBER=$((700000 + GITHUB_RUN_NUMBER))
+          # Flutter 的 split-per-abi 会给 arm32/arm64 各自追加 ABI 偏移。
+          # 为避免用户在不同 ABI 之间更新时被 Android 判定为降级，
+          # 每个 Actions run 预留 10000 个 versionCode。
+          BUILD_NUMBER=$((700000 + GITHUB_RUN_NUMBER * 10000))
           BUILD_NAME="7.0.${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
           echo "Building versionName=${BUILD_NAME}, versionCode=${BUILD_NUMBER}"
           echo "LEGACYTV_BUILD_NAME=${BUILD_NAME}" >> "$GITHUB_ENV"
