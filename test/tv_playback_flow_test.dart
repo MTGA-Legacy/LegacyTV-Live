@@ -35,6 +35,9 @@ class _FakeProvider implements TvProvider {
   }
 
   @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) => resolveStream(channel, quality: quality);
+
+  @override
   Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date) {
     if (!programsStarted.isCompleted) programsStarted.complete();
     return programs.future;
