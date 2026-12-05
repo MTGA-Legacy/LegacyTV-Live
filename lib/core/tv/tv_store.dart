@@ -520,7 +520,7 @@ class TvStore extends ChangeNotifier {
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
     try {
-      await provider.close();
+      await _closeProviderInstance(provider);
     } finally {
       super.dispose();
     }
