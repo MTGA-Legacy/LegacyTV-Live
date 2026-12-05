@@ -93,11 +93,11 @@ class LocalHlsProxy {
           final trimmed = line.trimRight();
           if (trimmed.isEmpty) return trimmed;
           final withAttributes = trimmed.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (match) {
-            final uri = sourceUri.resolve(match.group(1)!);
+            final uri = _resolvePlaylistUri(sourceUri, match.group(1)!);
             return 'URI="$uri"';
           });
           if (withAttributes.startsWith('#')) return withAttributes;
-          return sourceUri.resolve(withAttributes).toString();
+          return _resolvePlaylistUri(sourceUri, withAttributes).toString();
         }).join('\n');
 
         request.response
@@ -146,7 +146,10 @@ class LocalHlsProxy {
     }).then((builder) => builder.takeBytes());
     // 相对分片必须以最终重定向地址为基址。使用请求前的地址会让 CDN
     // 重定向后的 playlist 解析到错误主机，表现为有声无画面或持续卡顿。
-    final effectiveUri = response.redirects.isEmpty ? uri : response.redirects.last.location;
+    var effectiveUri = uri;
+    for (final redirect in response.redirects) {
+      effectiveUri = effectiveUri.resolve(redirect.location.toString());
+    }
     return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), effectiveUri);
   }
 
@@ -157,10 +160,22 @@ class LocalHlsProxy {
       for (var next = index + 1; next < lines.length; next++) {
         final value = lines[next].trim();
         if (value.isEmpty || value.startsWith('#')) continue;
-        return base.resolve(value);
+        return _resolvePlaylistUri(base, value);
       }
     }
     return null;
+  }
+
+  Uri _resolvePlaylistUri(Uri base, String value) {
+    final resolved = base.resolve(value);
+    // 一些央视频 CDN 把鉴权票据放在 playlist URL 的 query 中，分片只给
+    // 相对路径。RFC 解析会自然丢弃 base query，导致首个清单成功但随后
+    // 所有分片都返回 403；仅在相对地址自身没有 query 时继承票据。
+    final raw = Uri.tryParse(value);
+    if (raw != null && !raw.hasScheme && raw.host.isEmpty && raw.query.isEmpty && base.query.isNotEmpty && resolved.query.isEmpty) {
+      return resolved.replace(query: base.query);
+    }
+    return resolved;
   }
 
   void _recordManifest({required bool success, required int statusCode, required DateTime startedAt, String? reason, List<String> keyMethods = const []}) {

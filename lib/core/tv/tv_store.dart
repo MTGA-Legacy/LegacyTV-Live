@@ -35,6 +35,8 @@ class TvStore extends ChangeNotifier {
   int? _lastResolveDurationMs;
   bool _replayAfterResume = false;
   bool _streamNeedsRestart = false;
+  bool _disposed = false;
+  int _loadGeneration = 0;
 
   TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
 
@@ -87,17 +89,24 @@ class TvStore extends ChangeNotifier {
   bool get _programsNeedRefresh => programs.isEmpty || _programsLoadedAt == null || DateTime.now().difference(_programsLoadedAt!) >= const Duration(minutes: 5);
 
   Future<void> load() async {
+    if (_disposed) return;
+    final generation = ++_loadGeneration;
+    final loadProvider = provider;
+    final providerId = loadProvider.id;
     loading = true;
     error = null;
-    notifyListeners();
+    _notifyListeners();
     try {
-      channels = await provider.listChannels();
+      channels = await loadProvider.listChannels();
+      if (_disposed || generation != _loadGeneration || provider != loadProvider) return;
       if (channels.isEmpty) throw StateError('频道目录为空');
-      await TvPreferences.saveChannels(provider.id, channels.map((channel) => channel.toJson()).toList(growable: false));
+      await TvPreferences.saveChannels(providerId, channels.map((channel) => channel.toJson()).toList(growable: false));
+      if (_disposed || generation != _loadGeneration || provider != loadProvider) return;
       final saved = TvPreferences.lastChannel;
       current = channels.firstWhere((e) => e.channelNumber == saved, orElse: () => channels.first);
       await resolveCurrent();
     } catch (e, st) {
+      if (_disposed || generation != _loadGeneration || provider != loadProvider) return;
       final cached = _cachedChannels();
       if (cached.isNotEmpty) {
         channels = cached;
@@ -110,12 +119,15 @@ class TvStore extends ChangeNotifier {
         _logger.error(error, e, st);
       }
     } finally {
-      loading = false;
-      notifyListeners();
+      if (!_disposed && generation == _loadGeneration && provider == loadProvider) {
+        loading = false;
+        _notifyListeners();
+      }
     }
   }
 
   Future<void> select(TvChannel channel) async {
+    if (_disposed) return;
     _refreshTimer?.cancel();
     _resolveGeneration++;
     current = channel;
@@ -125,14 +137,20 @@ class TvStore extends ChangeNotifier {
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
-    notifyListeners();
+    _playbackBase = null;
+    _playbackStartedAt = null;
+    _programRefreshKey = null;
+    _notifyListeners();
     await resolveCurrent();
   }
 
   Future<void> selectProvider(String id) async {
+    if (_disposed) return;
     final next = registry[id];
     if (next == null || next.id == provider.id) return;
     _refreshTimer?.cancel();
+    _resolveGeneration++;
+    _programRefreshKey = null;
     provider = next;
     TvPreferences.providerId = next.id;
     channels = const [];
@@ -142,10 +160,13 @@ class TvStore extends ChangeNotifier {
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
+    _playbackBase = null;
+    _playbackStartedAt = null;
     await load();
   }
 
   Future<void> setQuality(TvQuality value) async {
+    if (_disposed) return;
     if (TvPreferences.quality == value) return;
     TvPreferences.quality = value;
     if (current == null) return;
@@ -153,22 +174,25 @@ class TvStore extends ChangeNotifier {
     _refreshTimer?.cancel();
     stream = null;
     _streamNeedsRestart = true;
-    notifyListeners();
+    _notifyListeners();
     await resolveCurrent(playbackTime: playback);
   }
 
   void setAutoRetry(bool value) {
+    if (_disposed) return;
     TvPreferences.autoRetry = value;
-    notifyListeners();
+    _notifyListeners();
   }
 
   Future<void> clearProgramCache() async {
+    if (_disposed) return;
     await TvPreferences.clearCache();
     _programsLoadedAt = null;
-    notifyListeners();
+    _notifyListeners();
   }
 
   Future<void> playProgram(TvProgram program) async {
+    if (_disposed) return;
     final channel = current;
     if (channel == null || program.start == null) return;
     _refreshTimer?.cancel();
@@ -178,11 +202,12 @@ class TvStore extends ChangeNotifier {
     stream = null;
     _streamNeedsRestart = true;
     error = null;
-    notifyListeners();
+    _notifyListeners();
     await resolveCurrent(playbackTime: program.start);
   }
 
   Future<void> returnToLive() async {
+    if (_disposed) return;
     _refreshTimer?.cancel();
     _playbackBase = null;
     _playbackStartedAt = null;
@@ -190,21 +215,23 @@ class TvStore extends ChangeNotifier {
     stream = null;
     _streamNeedsRestart = true;
     error = null;
-    notifyListeners();
+    _notifyListeners();
     await resolveCurrent();
   }
 
   Future<void> retryCurrentStream() async {
+    if (_disposed) return;
     final playback = isCatchup ? playbackTime : null;
     _refreshTimer?.cancel();
     stream = null;
     _streamNeedsRestart = true;
     error = null;
-    notifyListeners();
+    _notifyListeners();
     await resolveCurrent(playbackTime: playback);
   }
 
   Future<void> resolveCurrent({DateTime? playbackTime}) async {
+    if (_disposed) return;
     final channel = current;
     if (channel == null) return;
     final generation = ++_resolveGeneration;
@@ -214,7 +241,7 @@ class TvStore extends ChangeNotifier {
     final resolveStartedAt = DateTime.now();
     resolving = true;
     error = null;
-    notifyListeners();
+    _notifyListeners();
     try {
       final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: quality);
       if (generation != _resolveGeneration || current != channel) return;
@@ -265,10 +292,11 @@ class TvStore extends ChangeNotifier {
       }
       if ((nextStream != null || stream != null) && _programsNeedRefresh) {
         // 节目单请求不能挡住直播首帧；先让地址交给播放器，再后台回填节目单。
-        unawaited(_loadPrograms(channel).then((loadedPrograms) {
-          if (generation == _resolveGeneration && current == channel && loadedPrograms.isNotEmpty) {
+        final providerId = provider.id;
+        unawaited(_loadPrograms(channel, providerId).then((loadedPrograms) {
+          if (!_disposed && generation == _resolveGeneration && current == channel && provider.id == providerId && loadedPrograms.isNotEmpty) {
             programs = loadedPrograms;
-            notifyListeners();
+            _notifyListeners();
           }
         }));
       }
@@ -301,14 +329,14 @@ class TvStore extends ChangeNotifier {
     } finally {
       if (generation == _resolveGeneration) {
         resolving = false;
-        notifyListeners();
+        _notifyListeners();
       }
     }
   }
 
-  Future<List<TvProgram>> _loadPrograms(TvChannel channel) async {
+  Future<List<TvProgram>> _loadPrograms(TvChannel channel, String providerId) async {
     final date = DateTime.now();
-    final cached = TvPreferences.cachedPrograms(provider.id, channel.id, date);
+    final cached = TvPreferences.cachedPrograms(providerId, channel.id, date);
     List<TvProgram> stalePrograms = const [];
     if (cached != null) {
       try {
@@ -334,26 +362,26 @@ class TvStore extends ChangeNotifier {
       // 先显示旧节目单，过期数据在后台刷新；这样网络波动不会让电视页
       // 瞬间变成空白，也不会阻塞直播首帧。
       _programsLoadedAt = DateTime.now();
-      unawaited(_refreshPrograms(channel, date, stalePrograms));
+      unawaited(_refreshPrograms(channel, date, stalePrograms, providerId));
       return stalePrograms;
     }
-    return _refreshPrograms(channel, date, const []);
+    return _refreshPrograms(channel, date, const [], providerId);
   }
 
-  Future<List<TvProgram>> _refreshPrograms(TvChannel channel, DateTime date, List<TvProgram> stalePrograms) async {
+  Future<List<TvProgram>> _refreshPrograms(TvChannel channel, DateTime date, List<TvProgram> stalePrograms, String providerId) async {
+    if (_disposed || provider.id != providerId) return stalePrograms;
     final currentProvider = provider;
-    final providerId = currentProvider.id;
-    final refreshKey = '$providerId:${channel.id}';
+    final refreshKey = '$providerId:${channel.id}:${date.year}-${date.month}-${date.day}';
     if (_programRefreshKey == refreshKey) return stalePrograms;
     _programRefreshKey = refreshKey;
     try {
       final programs = await currentProvider.listPrograms(channel, date);
       if (programs.isNotEmpty) {
         await TvPreferences.savePrograms(providerId, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
-        if (current?.id == channel.id && provider.id == providerId) {
+        if (!_disposed && current?.id == channel.id && provider.id == providerId) {
           this.programs = programs;
           _programsLoadedAt = DateTime.now();
-          notifyListeners();
+          _notifyListeners();
         }
         return programs;
       }
@@ -416,7 +444,7 @@ class TvStore extends ChangeNotifier {
 
   /// 应用进入后台时停止地址刷新，避免电视退到桌面后仍持续请求接口。
   void pauseBackgroundRefresh() {
-    if (_backgroundPaused) return;
+    if (_disposed || _backgroundPaused) return;
     _backgroundPaused = true;
     _refreshTimer?.cancel();
     _refreshTimer = null;
@@ -426,12 +454,12 @@ class TvStore extends ChangeNotifier {
     stream = null;
     _streamNeedsRestart = true;
     resolving = false;
-    notifyListeners();
+    _notifyListeners();
   }
 
   /// 应用回到前台时重新获取一次直播令牌；播放中的播放器由控制器负责恢复。
   void resumeBackgroundRefresh() {
-    if (!_backgroundPaused) return;
+    if (_disposed || !_backgroundPaused) return;
     _backgroundPaused = false;
     final base = _playbackBase;
     final started = _playbackStartedAt;
@@ -460,8 +488,15 @@ class TvStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _resolveGeneration++;
+    _loadGeneration++;
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
     super.dispose();
+  }
+
+  void _notifyListeners() {
+    if (!_disposed) notifyListeners();
   }
 }

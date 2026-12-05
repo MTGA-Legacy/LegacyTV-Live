@@ -6,16 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      deep_diagnostics:
-        description: '开启底层播放器诊断（仍使用 Release 压缩和混淆）'
-        required: false
-        type: boolean
-        default: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deep_diagnostics: [false, true]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -54,13 +52,18 @@ jobs:
           EOF
       - name: Build compressed Release APKs
         env:
-          DEEP_DIAGNOSTICS: ${{ inputs.deep_diagnostics || 'false' }}
+          DEEP_DIAGNOSTICS: ${{ matrix.deep_diagnostics }}
         run: |
           # Flutter 的 split-per-abi 会给 arm32/arm64 各自追加 ABI 偏移。
           # 为避免用户在不同 ABI 之间更新时被 Android 判定为降级，
           # 每个 Actions run 预留 10000 个 versionCode。
           BUILD_NUMBER=$((700000 + GITHUB_RUN_NUMBER * 10000))
-          BUILD_NAME="7.0.${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          if [[ "$DEEP_DIAGNOSTICS" == "true" ]]; then
+            BUILD_SUFFIX="-deep"
+          else
+            BUILD_SUFFIX=""
+          fi
+          BUILD_NAME="7.0.${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}${BUILD_SUFFIX}"
           echo "Building versionName=${BUILD_NAME}, versionCode=${BUILD_NUMBER}"
           echo "LEGACYTV_BUILD_NAME=${BUILD_NAME}" >> "$GITHUB_ENV"
           echo "LEGACYTV_BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
@@ -129,7 +132,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
-          name: legacytv-live-apks
+          name: legacytv-live-apks-${{ matrix.deep_diagnostics }}
           path: |
             build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk
             build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk

@@ -121,6 +121,7 @@ class DebugServer {
       'bufferPositionMs': player.bufferPosition.inMilliseconds,
       'positionAgeMs': player.positionAgeMs,
       'videoStalled': player.videoStalled,
+      'audioVideoStalled': player.audioVideoStalled,
       'videoDecodeFps': player.videoDecodeFps,
       'videoOutputFps': player.videoOutputFps,
       'videoFpsStallAgeMs': player.videoFpsStallAgeMs,
@@ -149,6 +150,7 @@ class DebugServer {
     final recommendation = switch (diagnosis) {
       'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
       'video_decode_stalled' => '视频输出帧率持续为零或视频位置停滞；优先检查软解负载和视频轨。',
+      'audio_video_stalled' => '音频已渲染但视频位置持续不变；优先检查软解负载、视频轨和关键帧。',
       'catchup_completed' => '回看流已到末尾，返回直播或重新选择节目。',
       'live_stream_ended' => '直播流意外结束，播放器正在重新连接；若持续出现请检查 CDN 候选和网络。',
       'player_error' => '播放器进入错误态，检查日志中的播放器错误并切换备用地址。',

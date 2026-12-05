@@ -32,6 +32,7 @@ class TvPlayerController extends ChangeNotifier {
   TvStream? _activeStream;
   int _candidateIndex = 0;
   bool _fallbackInFlight = false;
+  bool _refreshRecoveryInFlight = false;
   bool _backgroundPaused = false;
   bool _completionRecoveryInFlight = false;
   bool _completionReported = false;
@@ -76,12 +77,14 @@ class TvPlayerController extends ChangeNotifier {
     return DateTime.now().difference(changedAt).inMilliseconds;
   }
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
+  bool get audioVideoStalled => audioRendered && videoStalled && !buffering;
   bool get videoOutputStalled =>
       _zeroVideoFpsSince != null && DateTime.now().difference(_zeroVideoFpsSince!) >= const Duration(seconds: 6);
   int? get videoFpsStallAgeMs => _zeroVideoFpsSince == null ? null : DateTime.now().difference(_zeroVideoFpsSince!).inMilliseconds;
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
     if (_liveStreamEnded) return 'live_stream_ended';
+    if (audioVideoStalled) return 'audio_video_stalled';
     if (videoOutputStalled) return 'video_decode_stalled';
     if (state == TvPlaybackState.loading && buffering) return 'network_buffering';
     if (videoStalled && buffering) return 'network_buffering';
@@ -216,6 +219,7 @@ class TvPlayerController extends ChangeNotifier {
     _activeStream = stream;
     _candidateIndex = 0;
     _fallbackInFlight = false;
+    _refreshRecoveryInFlight = false;
     currentUrl = _candidateAt(stream, 0);
     _completionRecoveryInFlight = false;
     _completionReported = false;
@@ -269,6 +273,33 @@ class TvPlayerController extends ChangeNotifier {
     if (_fallbackInFlight || generation != _generation || _disposed) return;
     final stream = _activeStream;
     if (!autoRetry || stream == null || _candidateIndex + 1 >= stream.candidates.length) {
+      if (autoRetry && refreshStream != null && !_refreshRecoveryInFlight) {
+        _refreshRecoveryInFlight = true;
+        _watchdog?.cancel();
+        state = TvPlaybackState.loading;
+        rendered = false;
+        errorMessage = null;
+        DiagnosticsStore.record('playback_retry_refresh', {
+          'generation': generation,
+          'reason': message,
+          'candidateCount': stream?.candidates.length ?? 0,
+        });
+        try {
+          await refreshStream!.call();
+          // Store 成功刷新后会触发新的 play() 并递增 generation。只有没有
+          // 新播放任务接管时，才把本次恢复标记为失败。
+          if (generation == _generation && !_disposed && !rendered) {
+            _setError(message, error, stack);
+          }
+        } catch (refreshError, refreshStack) {
+          if (generation == _generation && !_disposed) {
+            _setError('播放地址刷新失败', refreshError, refreshStack);
+          }
+        } finally {
+          _refreshRecoveryInFlight = false;
+        }
+        return;
+      }
       _setError(message, error, stack);
       return;
     }
@@ -286,6 +317,7 @@ class TvPlayerController extends ChangeNotifier {
       return;
     }
     _fallbackInFlight = false;
+    _refreshRecoveryInFlight = false;
   }
 
   Future<void> _applyOptions() async {

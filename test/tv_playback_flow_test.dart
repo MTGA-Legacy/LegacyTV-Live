@@ -89,10 +89,11 @@ void main() {
     final upstreamRoot = 'http://127.0.0.1:${upstream.port}/channel/';
     upstream.listen((request) {
       final name = request.uri.pathSegments.last;
+      final segment = name == 'query.m3u8' ? '${name.replaceFirst('.m3u8', '.ts')}' : '${name.replaceFirst('.m3u8', '.ts')}?token=$name';
       request.response
         ..statusCode = HttpStatus.ok
         ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
-        ..write('#EXTM3U\n#EXTINF:5,\n${name.replaceFirst('.m3u8', '.ts')}?token=${name}\n');
+        ..write('#EXTM3U\n#EXTINF:5,\n$segment\n');
       request.response.close();
     });
 
@@ -117,6 +118,10 @@ void main() {
 
     final first = await readPlaylist();
     expect(first, contains('${upstreamRoot}first.ts?token=first.m3u8'));
+
+    store.stream = TvStream(url: '${upstreamRoot}query.m3u8?auth=one', source: 'bkliveinfo');
+    final inheritedQuery = await readPlaylist();
+    expect(inheritedQuery, contains('${upstreamRoot}query.ts?auth=one'));
 
     store.stream = TvStream(url: '${upstreamRoot}second.m3u8?auth=two', source: 'bkliveinfo');
     final second = await readPlaylist();
