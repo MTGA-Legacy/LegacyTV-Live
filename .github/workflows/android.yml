@@ -32,10 +32,44 @@ jobs:
         run: flutter analyze
       - name: Unit tests
         run: flutter test
+      - name: Configure stable release signing
+        if: github.event_name != 'pull_request'
+        env:
+          LEGACYTV_KEYSTORE_BASE64: ${{ secrets.LEGACYTV_KEYSTORE_BASE64 }}
+          LEGACYTV_KEYSTORE_PASSWORD: ${{ secrets.LEGACYTV_KEYSTORE_PASSWORD }}
+          LEGACYTV_KEY_ALIAS: ${{ secrets.LEGACYTV_KEY_ALIAS }}
+          LEGACYTV_KEY_PASSWORD: ${{ secrets.LEGACYTV_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$LEGACYTV_KEYSTORE_BASE64"
+          test -n "$LEGACYTV_KEYSTORE_PASSWORD"
+          test -n "$LEGACYTV_KEY_ALIAS"
+          test -n "$LEGACYTV_KEY_PASSWORD"
+          printf '%s' "$LEGACYTV_KEYSTORE_BASE64" | base64 --decode > android/app/legacytv-release.jks
+          cat > android/keystore.properties <<EOF
+          storeFile=legacytv-release.jks
+          storePassword=$LEGACYTV_KEYSTORE_PASSWORD
+          keyAlias=$LEGACYTV_KEY_ALIAS
+          keyPassword=$LEGACYTV_KEY_PASSWORD
+          EOF
       - name: Build compressed Release APKs
         env:
           DEEP_DIAGNOSTICS: ${{ inputs.deep_diagnostics || 'false' }}
-        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --dart-define=LEGACYTV_DEEP_DIAGNOSTICS=${DEEP_DIAGNOSTICS}
+        run: |
+          # GITHUB_RUN_NUMBER 在同一工作流内单调递增；700000 保证高于旧版
+          # versionCode=700，并保留足够空间给后续构建。
+          BUILD_NUMBER=$((700000 + GITHUB_RUN_NUMBER))
+          BUILD_NAME="7.0.${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          echo "Building versionName=${BUILD_NAME}, versionCode=${BUILD_NUMBER}"
+          echo "LEGACYTV_BUILD_NAME=${BUILD_NAME}" >> "$GITHUB_ENV"
+          echo "LEGACYTV_BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
+          flutter build apk --release --split-per-abi \
+            --target-platform android-arm,android-arm64 \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --dart-define=LEGACYTV_BUILD_NAME=${BUILD_NAME} \
+            --dart-define=LEGACYTV_BUILD_NUMBER=${BUILD_NUMBER} \
+            --dart-define=LEGACYTV_DEEP_DIAGNOSTICS=${DEEP_DIAGNOSTICS}
       - name: Rename and verify ABI APKs
         shell: bash
         run: |
@@ -58,8 +92,12 @@ jobs:
           unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/armeabi-v7a/libijkplayer.so'
           unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/arm64-v8a/libijkplayer.so'
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: legacytv-live-apks
           path: |
             build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk
             build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk
+      - name: Remove signing material
+        if: ${{ always() }}
+        run: python3 -c "from pathlib import Path; [Path(p).unlink(missing_ok=True) for p in ('android/app/legacytv-release.jks', 'android/keystore.properties')]"

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'core/debug/debug_server.dart';
 import 'core/log/logger.dart';
 import 'core/network/http_client.dart';
+import 'core/network/local_hls_proxy.dart';
 import 'core/player/tv_player_controller.dart';
 import 'core/settings/preferences.dart';
 import 'core/tv/tv_store.dart';
@@ -26,19 +27,22 @@ Future<void> main() async {
   final registry = TvProviderRegistry([provider]);
   final selectedProvider = registry[TvPreferences.providerId] ?? provider;
   final store = TvStore(provider: selectedProvider, registry: registry);
-  final player = TvPlayerController();
+  final hlsProxy = LocalHlsProxy(store: store);
+  await hlsProxy.start();
+  final player = TvPlayerController(hlsProxy: hlsProxy);
   player.autoRetry = TvPreferences.autoRetry;
   await player.initialize();
   final debug = DebugServer(store: store, player: player);
   unawaited(debug.start());
 
-  runApp(LegacyTvApp(store: store, player: player));
+  runApp(LegacyTvApp(store: store, player: player, hlsProxy: hlsProxy));
 }
 
 class LegacyTvApp extends StatefulWidget {
   final TvStore store;
   final TvPlayerController player;
-  const LegacyTvApp({super.key, required this.store, required this.player});
+  final LocalHlsProxy hlsProxy;
+  const LegacyTvApp({super.key, required this.store, required this.player, required this.hlsProxy});
 
   @override
   State<LegacyTvApp> createState() => _LegacyTvAppState();
@@ -78,6 +82,7 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     unawaited(widget.player.disposePlayer());
+    unawaited(widget.hlsProxy.close());
     widget.store.dispose();
     super.dispose();
   }

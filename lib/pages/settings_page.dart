@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/player/tv_player_controller.dart';
+import '../core/app_info.dart';
 import '../core/debug/diagnostics.dart';
 import '../core/settings/preferences.dart';
 import '../core/tv/models.dart';
@@ -169,7 +170,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   _statusItem('当前节目', store.currentProgram?.title ?? '未获取'),
                   _statusItem('节目单', '${store.programs.length} 项'),
                   _statusItem('局域网调试接口', '端口 10381'),
-                  _statusItem('版本', '7.0.0+700'),
+                  _statusItem('版本', '$legacyVersionName+$legacyVersionCode'),
                   _statusItem('ABI', 'armeabi-v7a / arm64-v8a 分包'),
                   _statusItem('深度诊断', deepDiagnosticsEnabled ? '构建时已开启' : '正式包已关闭'),
                   const SizedBox(height: 30),

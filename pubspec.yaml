@@ -1,7 +1,9 @@
 name: legacytv_live
 description: LegacyTV Live，面向 Android 4.4 老电视的央视频直播客户端。
 publish_to: none
-version: 7.0.0+700
+# CI 覆盖为单调递增的 Actions 构建号；本地构建也使用高于旧版的基线，
+# 避免 Android 4.4 把新包识别成降级包。
+version: 7.0.1+700000
 
 environment:
   sdk: ^3.1.0

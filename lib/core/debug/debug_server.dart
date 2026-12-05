@@ -11,6 +11,7 @@ import '../player/tv_player_controller.dart';
 import '../tv/models.dart';
 import '../tv/tv_store.dart';
 import 'diagnostics.dart';
+import '../app_info.dart';
 
 class DebugServer {
   static const port = 10381;
@@ -74,6 +75,8 @@ class DebugServer {
 
   Map<String, dynamic> _status() => {
         'app': 'LegacyTV Live',
+        'versionName': legacyVersionName,
+        'versionCode': int.tryParse(legacyVersionCode),
         'provider': store.provider.id,
         'channel': store.current?.name,
         'playerState': player.state.name,
@@ -156,13 +159,9 @@ class DebugServer {
         'groups': store.groups,
         'resolving': store.resolving,
         'error': store.error,
-        if (deepDiagnosticsEnabled) ...{
-          'stream': store.stream?.url,
-          'streamCandidates': store.stream?.candidates,
-        } else ...{
-          'streamHost': store.stream == null ? null : Uri.tryParse(store.stream!.url)?.host,
-          'streamCandidateCount': store.stream?.candidates.length ?? 0,
-        },
+        // 完整播放 URL 含短时鉴权令牌，深度诊断也不通过局域网接口公开。
+        'streamHost': store.stream == null ? null : Uri.tryParse(store.stream!.url)?.host,
+        'streamCandidateCount': store.stream?.candidates.length ?? 0,
         'streamSource': store.stream?.source,
         'catchup': store.isCatchup,
         'playbackTime': store.playbackTime?.toIso8601String(),

@@ -27,7 +27,6 @@ class _TvPageState extends State<TvPage> {
   int _panelIndex = 0;
   bool _programPanelVisible = false;
   int _programIndex = 0;
-  String? _lastStreamUrl;
   TvChannel? _lastChannel;
   Timer? _hideInfoTimer;
   Timer? _progressTimer;
@@ -54,20 +53,18 @@ class _TvPageState extends State<TvPage> {
     final channelChanged = channel != _lastChannel;
     if (channel != null && channel != _lastChannel) {
       _lastChannel = channel;
-      _lastStreamUrl = null;
       _showInfo = true;
       _hideInfoTimer?.cancel();
       _hideInfoTimer = Timer(const Duration(seconds: 4), () {
         if (mounted) setState(() => _showInfo = false);
       });
     }
-    // 频道切换或进入回看时，Store 会先清空 stream；下一个地址必须重新建播。
-    if (stream == null) _lastStreamUrl = null;
     if (stream != null && !store.resolving) {
-      final shouldRestart = _lastStreamUrl == null || stream.url != _lastStreamUrl || player.state != TvPlaybackState.playing || channelChanged || store.replayAfterResume;
-      _lastStreamUrl = stream.url;
+      // 直播令牌会周期性刷新，但刷新地址不等于切台。只在 Store 明确要求
+      // 重建（切台、清晰度、回看、恢复前台）时重新初始化 IJK。
+      final shouldRestart = store.streamNeedsRestart || channelChanged || store.replayAfterResume || player.state == TvPlaybackState.error;
       if (shouldRestart) {
-        store.consumeReplayAfterResume();
+        store.consumeStreamRestart();
         unawaited(player.play(stream));
       }
     }

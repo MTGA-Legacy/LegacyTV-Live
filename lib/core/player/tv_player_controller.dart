@@ -5,6 +5,7 @@ import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
 import 'package:flutter/foundation.dart';
 
 import '../log/logger.dart';
+import '../network/local_hls_proxy.dart';
 import '../tv/models.dart';
 import '../debug/diagnostics.dart';
 
@@ -15,6 +16,7 @@ enum TvPlaybackState { idle, loading, playing, completed, error }
 /// 只保留 IJK/FFmpeg 软件解码路径。播放器选项集中在这里，页面不需要知道
 /// mediacodec、缓冲或原生状态细节；以后替换内核时也只改这一层。
 class TvPlayerController extends ChangeNotifier {
+  final LocalHlsProxy? hlsProxy;
   final _logger = LoggerStore.create('播放器');
   FijkPlayer player = FijkPlayer();
   TvPlaybackState state = TvPlaybackState.idle;
@@ -66,6 +68,7 @@ class TvPlayerController extends ChangeNotifier {
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
     if (_liveStreamEnded) return 'live_stream_ended';
+    if (state == TvPlaybackState.loading && buffering) return 'network_buffering';
     if (videoStalled && buffering) return 'network_buffering';
     if (videoStalled) return 'video_decode_stalled';
     if (state == TvPlaybackState.error) return 'player_error';
@@ -144,7 +147,8 @@ class TvPlayerController extends ChangeNotifier {
     await player.setOption(FijkOption.formatCategory, 'referer', referer);
     await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
     if (generation != _generation) return;
-    await player.setDataSource(currentUrl);
+    final proxyUrl = !stream.catchup && _candidateIndex == 0 ? hlsProxy?.playlistUrl : null;
+    await player.setDataSource(proxyUrl ?? currentUrl);
     if (generation != _generation) return;
     await player.prepareAsync();
     if (generation != _generation) return;
@@ -153,6 +157,8 @@ class TvPlayerController extends ChangeNotifier {
       if (!_disposed && generation == _generation && !rendered) unawaited(_tryNextCandidate(generation, '起播超时'));
     });
   }
+
+  TvPlayerController({this.hlsProxy});
 
   Future<void> _tryNextCandidate(int generation, String message, [Object? error, StackTrace? stack]) async {
     if (_fallbackInFlight || generation != _generation || _disposed) return;
@@ -231,7 +237,13 @@ class TvPlayerController extends ChangeNotifier {
       resolution = size;
       aspectRatio = size.aspectRatio;
     }
-    if (player.state == FijkState.prepared || player.state == FijkState.started) {
+    if (player.state == FijkState.idle || player.state == FijkState.initialized || player.state == FijkState.asyncPreparing || (player.state == FijkState.prepared && !value.videoRenderStart)) {
+      if (state != TvPlaybackState.loading && state != TvPlaybackState.completed) {
+        state = TvPlaybackState.loading;
+        notifyListeners();
+      }
+    }
+    if ((player.state == FijkState.prepared || player.state == FijkState.started) && value.videoRenderStart) {
       if (state != TvPlaybackState.playing) {
         state = TvPlaybackState.playing;
         _watchdog?.cancel();

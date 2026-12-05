@@ -34,6 +34,7 @@ class TvStore extends ChangeNotifier {
   String? _lastResolveError;
   int? _lastResolveDurationMs;
   bool _replayAfterResume = false;
+  bool _streamNeedsRestart = false;
 
   TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
 
@@ -63,6 +64,7 @@ class TvStore extends ChangeNotifier {
   String? get lastResolveError => _lastResolveError;
   int? get lastResolveDurationMs => _lastResolveDurationMs;
   bool get replayAfterResume => _replayAfterResume;
+  bool get streamNeedsRestart => _streamNeedsRestart;
   Map<String, dynamic>? get recentRequest {
     final channel = current;
     if (channel == null) return null;
@@ -119,6 +121,7 @@ class TvStore extends ChangeNotifier {
     current = channel;
     TvPreferences.lastChannel = channel.channelNumber;
     stream = null;
+    _streamNeedsRestart = true;
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
@@ -135,6 +138,7 @@ class TvStore extends ChangeNotifier {
     channels = const [];
     current = null;
     stream = null;
+    _streamNeedsRestart = true;
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
@@ -148,6 +152,7 @@ class TvStore extends ChangeNotifier {
     final playback = isCatchup ? playbackTime : null;
     _refreshTimer?.cancel();
     stream = null;
+    _streamNeedsRestart = true;
     notifyListeners();
     await resolveCurrent(playbackTime: playback);
   }
@@ -171,6 +176,7 @@ class TvStore extends ChangeNotifier {
     _playbackStartedAt = DateTime.now();
     selectedProgram = program;
     stream = null;
+    _streamNeedsRestart = true;
     error = null;
     notifyListeners();
     await resolveCurrent(playbackTime: program.start);
@@ -182,6 +188,7 @@ class TvStore extends ChangeNotifier {
     _playbackStartedAt = null;
     selectedProgram = null;
     stream = null;
+    _streamNeedsRestart = true;
     error = null;
     notifyListeners();
     await resolveCurrent();
@@ -202,7 +209,9 @@ class TvStore extends ChangeNotifier {
       final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: quality);
       if (generation != _resolveGeneration || current != channel) return;
       if (nextStream != null && nextStream.url.isNotEmpty) {
+        final hadStream = stream != null && stream!.url.isNotEmpty;
         stream = nextStream;
+        if (!hadStream) _streamNeedsRestart = true;
         error = null;
         _lastResolveResult = 'ok';
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
@@ -221,6 +230,7 @@ class TvStore extends ChangeNotifier {
         final cached = playbackTime == null ? _recentStream(channel) : null;
         if (cached != null) {
           stream = cached;
+          _streamNeedsRestart = true;
           error = null;
           _lastResolveResult = 'cached';
           _logger.warning('${channel.name} 地址获取为空，使用最近成功请求缓存');
@@ -242,10 +252,13 @@ class TvStore extends ChangeNotifier {
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
       if ((nextStream != null || stream != null) && _programsNeedRefresh) {
-        final loadedPrograms = await _loadPrograms(channel);
-        if (generation == _resolveGeneration && current == channel) {
-          programs = loadedPrograms;
-        }
+        // 节目单请求不能挡住直播首帧；先让地址交给播放器，再后台回填节目单。
+        unawaited(_loadPrograms(channel).then((loadedPrograms) {
+          if (generation == _resolveGeneration && current == channel && loadedPrograms.isNotEmpty) {
+            programs = loadedPrograms;
+            notifyListeners();
+          }
+        }));
       }
       if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
         _scheduleRefresh(channel, playbackTime);
@@ -259,6 +272,7 @@ class TvStore extends ChangeNotifier {
         final cached = playbackTime == null ? _recentStream(channel) : null;
         if (cached != null) {
           stream = cached;
+          _streamNeedsRestart = true;
           error = null;
           _lastResolveResult = 'cached';
           _logger.warning('${channel.name} 地址请求失败，使用最近成功请求缓存');
@@ -370,9 +384,9 @@ class TvStore extends ChangeNotifier {
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
     if (_backgroundPaused) return;
-    // BK 地址令牌很短，旧接口地址寿命更长但也需要周期性刷新。
-    // 直播保持 10 秒刷新，回看和旧接口使用 30 秒，避免回到旧版每 8 秒重启。
-    final refreshDelay = playbackTime == null && stream?.source == 'bkliveinfo' ? const Duration(seconds: 10) : const Duration(seconds: 30);
+    // BK 地址令牌大约 12 秒过期，提前 4 秒续期；本地 HLS 代理会把新
+    // 清单交给现有 IJK 实例，续期不会重新起播。
+    final refreshDelay = playbackTime == null && stream?.source == 'bkliveinfo' ? const Duration(seconds: 8) : const Duration(seconds: 30);
     _nextRefreshAt = DateTime.now().add(refreshDelay);
     _refreshTimer = Timer(refreshDelay, () async {
       if (_backgroundPaused || current != channel) return;
@@ -410,6 +424,11 @@ class TvStore extends ChangeNotifier {
   bool get backgroundPaused => _backgroundPaused;
 
   void consumeReplayAfterResume() {
+    _replayAfterResume = false;
+  }
+
+  void consumeStreamRestart() {
+    _streamNeedsRestart = false;
     _replayAfterResume = false;
   }
 

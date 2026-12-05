@@ -29,6 +29,7 @@ if (flutterVersionName == null) {
 def keystorePropertiesFile = rootProject.file('keystore.properties')
 def keystoreProperties = new Properties()
 def hasKeystore = keystorePropertiesFile.exists()
+def isPullRequestBuild = System.getenv('GITHUB_EVENT_NAME') == 'pull_request'
 if (hasKeystore) {
     keystorePropertiesFile.withReader('UTF-8') { reader ->
         keystoreProperties.load(reader)
@@ -85,9 +86,11 @@ android {
         release {
             if (hasKeystore && keystoreProperties['storeFile'] != null) {
                 signingConfig signingConfigs.release
-            } else {
-                logger.warn('未找到有效的 keystore.properties，将使用 debug 签名。')
+            } else if (isPullRequestBuild) {
+                logger.warn('Pull request 构建没有发布签名密钥，使用临时 debug 签名；该产物不上传。')
                 signingConfig signingConfigs.debug
+            } else {
+                throw new GradleException('Release 构建缺少稳定签名密钥，拒绝生成不能覆盖安装的 APK。')
             }
             minifyEnabled true
             shrinkResources true
