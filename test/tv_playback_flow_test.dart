@@ -128,4 +128,71 @@ void main() {
     expect(proxy.playlistUrl, fixedPlaylistUrl);
     expect(second, contains('${upstreamRoot}second.ts?token=second.m3u8'));
   });
+
+  test('备用候选锁定并按清晰度选择 master 清单档位', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final root = 'http://127.0.0.1:${upstream.port}/';
+    upstream.listen((request) {
+      final path = request.uri.path;
+      if (path.endsWith('/bad.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.badGateway
+          ..write('bad');
+      } else if (path.endsWith('/master.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720.m3u8\n');
+      } else if (path.endsWith('/1080.m3u8') || path.endsWith('/720.m3u8')) {
+        final height = path.endsWith('/1080.m3u8') ? '1080' : '720';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
+      } else {
+        request.response.statusCode = HttpStatus.notFound;
+      }
+      request.response.close();
+    });
+
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(
+        url: '${root}bad.m3u8',
+        candidates: ['${root}bad.m3u8', '${root}master.m3u8'],
+        source: 'bkliveinfo',
+        quality: TvQuality.standard,
+      );
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    await proxy.start();
+
+    final request = await client.getUrl(Uri.parse(proxy.playlistUrlFor(1)!));
+    final response = await request.close();
+    final playlist = await response.transform(utf8.decoder).join();
+    expect(response.statusCode, HttpStatus.ok);
+    expect(playlist, contains('/720.ts'));
+    expect(playlist, isNot(contains('/1080.ts')));
+    expect(proxy.diagnostics['lastCandidateIndex'], 1);
+    expect(proxy.diagnostics['lastCandidateSuccess'], isTrue);
+
+    store.stream = TvStream(
+      url: '${root}master.m3u8',
+      candidates: ['${root}master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final highRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final highResponse = await highRequest.close();
+    final highPlaylist = await highResponse.transform(utf8.decoder).join();
+    expect(highResponse.statusCode, HttpStatus.ok);
+    expect(highPlaylist, contains('/1080.ts'));
+  });
 }
