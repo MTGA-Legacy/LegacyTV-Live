@@ -27,6 +27,10 @@ class LocalHlsProxy {
   DateTime? lastManifestAt;
   DateTime? lastManifestSuccessAt;
   int? lastCandidateIndex;
+  String? lastCandidateHost;
+  int? lastCandidateStatusCode;
+  int? lastCandidateDurationMs;
+  bool? lastCandidateSuccess;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -38,6 +42,10 @@ class LocalHlsProxy {
         'lastManifestAt': lastManifestAt?.toIso8601String(),
         'lastManifestSuccessAt': lastManifestSuccessAt?.toIso8601String(),
         'lastCandidateIndex': lastCandidateIndex,
+        'lastCandidateHost': lastCandidateHost,
+        'lastCandidateStatusCode': lastCandidateStatusCode,
+        'lastCandidateDurationMs': lastCandidateDurationMs,
+        'lastCandidateSuccess': lastCandidateSuccess,
       };
 
   LocalHlsProxy({required this.store});
@@ -92,12 +100,20 @@ class LocalHlsProxy {
     var lastStatusCode = HttpStatus.badGateway;
     var manifestValid = false;
     final encryptionMethods = <String>{};
-    for (final candidate in candidates) {
+    for (var offset = 0; offset < candidates.length; offset++) {
+      final candidate = candidates[offset];
+      final candidateIndex = (startIndex + offset) % allCandidates.length;
+      final candidateStartedAt = DateTime.now();
+      lastCandidateIndex = candidateIndex;
+      lastCandidateHost = Uri.tryParse(candidate)?.host;
       try {
         // 单个 CDN 节点不能占满短令牌窗口；3 秒无响应就切备用入口。
         var fetched = await _fetchManifest(Uri.parse(candidate), stream);
         lastStatusCode = fetched.statusCode;
-        if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) continue;
+        if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
+          _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
+          continue;
+        }
 
         // 官方地址有时是 master playlist。若把 master 中的 variant 直接
         // 交给 IJK，variant 地址不会经过本地代理，短令牌过期后会出现“有
@@ -106,7 +122,10 @@ class LocalHlsProxy {
         if (variant != null) {
           fetched = await _fetchManifest(variant, stream);
           lastStatusCode = fetched.statusCode;
-          if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) continue;
+          if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
+            _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
+            continue;
+          }
         }
 
         final manifest = fetched.text;
@@ -114,7 +133,10 @@ class LocalHlsProxy {
             .allMatches(manifest)
             .map((match) => match.group(1)!.trim()));
         final sourceUri = fetched.uri;
-        if (!manifest.split(RegExp(r'\r?\n')).any((line) => line.trim().isNotEmpty && !line.trim().startsWith('#'))) continue;
+        if (!manifest.split(RegExp(r'\r?\n')).any((line) => line.trim().isNotEmpty && !line.trim().startsWith('#'))) {
+          _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
+          continue;
+        }
         final rewritten = manifest.split('\n').map((line) {
           final trimmed = line.trimRight();
           if (trimmed.isEmpty) return trimmed;
@@ -135,6 +157,7 @@ class LocalHlsProxy {
         request.response.write(rewritten);
         await request.response.close();
         manifestValid = true;
+        _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, true);
         _recordManifest(success: true, statusCode: fetched.statusCode, startedAt: startedAt, keyMethods: encryptionMethods.toList());
         DiagnosticsStore.record('hls_manifest', {
           'statusCode': fetched.statusCode,
@@ -145,6 +168,7 @@ class LocalHlsProxy {
         });
         return;
       } catch (error) {
+        _recordCandidate(candidateIndex, lastStatusCode, candidateStartedAt, false, error: error.runtimeType.toString());
         _logger.warning('拉取 HLS 播放列表失败（${error.runtimeType}）');
       }
     }
@@ -157,6 +181,22 @@ class LocalHlsProxy {
       'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
       'referenceCount': 0,
       'keyMethods': encryptionMethods.toList(growable: false),
+    });
+  }
+
+  void _recordCandidate(int index, int statusCode, DateTime startedAt, bool success, {String? error}) {
+    lastCandidateIndex = index;
+    lastCandidateStatusCode = statusCode;
+    lastCandidateDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
+    lastCandidateSuccess = success;
+    DiagnosticsStore.record('hls_candidate', {
+      'candidateIndex': index,
+      'candidateHost': lastCandidateHost,
+      'candidateCount': store.stream?.candidates.length ?? 0,
+      'statusCode': statusCode,
+      'elapsedMs': lastCandidateDurationMs,
+      'success': success,
+      if (error != null) 'errorType': error,
     });
   }
 
