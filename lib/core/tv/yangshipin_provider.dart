@@ -15,7 +15,7 @@ import 'models.dart';
 ///
 /// 请求链路为 player/auth -> OpenAPI token -> get_live_info。三步复用同一
 /// guid，并携带 player token、SDK 签名、请求序号和 yspticket。
-class YangshipinProvider implements TvProvider {
+class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   static const _authUri = 'https://player-api.yangshipin.cn/v1/player/auth';
   static const _openTokenUri = 'https://h5access.yangshipin.cn/web/open/token';
   static const _liveInfoUri = 'https://player-api.yangshipin.cn/v1/player/get_live_info';

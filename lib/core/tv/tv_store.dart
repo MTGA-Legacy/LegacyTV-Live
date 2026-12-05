@@ -531,6 +531,7 @@ class TvStore extends ChangeNotifier {
   }
 
   Future<void> _closeProviderInstance(TvProvider target) async {
+    if (target is! TvProviderLifecycle) return;
     try {
       await target.close();
     } catch (error, stack) {

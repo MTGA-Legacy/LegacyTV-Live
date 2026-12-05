@@ -151,8 +151,11 @@ abstract interface class TvProvider {
   /// Provider 没有回看能力时默认仍解析直播，保持扩展实现的兼容性。
   Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) => resolveStream(channel, quality: quality);
   Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date);
-  /// 释放 Provider 持有的网络或平台资源。默认 Provider 不需要释放资源。
-  Future<void> close() async {}
+}
+
+/// 可选的 Provider 资源释放能力，不改变旧 Provider 的接入接口。
+abstract interface class TvProviderLifecycle {
+  Future<void> close();
 }
 
 class TvProviderRegistry {
