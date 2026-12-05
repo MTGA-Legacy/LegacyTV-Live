@@ -31,6 +31,7 @@ class _TvPageState extends State<TvPage> {
   String? _lastStreamUrl;
   TvChannel? _lastChannel;
   Timer? _hideInfoTimer;
+  Timer? _progressTimer;
   bool _showInfo = true;
 
   TvStore get store => widget.tvStore;
@@ -42,6 +43,9 @@ class _TvPageState extends State<TvPage> {
     store.addListener(_onStoreChanged);
     player.addListener(_onPlayerChanged);
     _focusNode.requestFocus();
+    _progressTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && store.programs.isNotEmpty) setState(() {});
+    });
     unawaited(store.load());
   }
 
@@ -70,6 +74,7 @@ class _TvPageState extends State<TvPage> {
   @override
   void dispose() {
     _hideInfoTimer?.cancel();
+    _progressTimer?.cancel();
     store.removeListener(_onStoreChanged);
     player.removeListener(_onPlayerChanged);
     _focusNode.dispose();
