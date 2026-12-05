@@ -60,6 +60,9 @@ jobs:
           BUILD_NUMBER=$((700000 + GITHUB_RUN_NUMBER * 10000))
           if [[ "$DEEP_DIAGNOSTICS" == "true" ]]; then
             BUILD_SUFFIX="-deep"
+            # 深度诊断包与普通包使用同一签名和包名，但必须拥有更高的
+            # versionCode，便于先装普通包再覆盖安装深度诊断包。
+            BUILD_NUMBER=$((BUILD_NUMBER + 5000))
           else
             BUILD_SUFFIX=""
           fi

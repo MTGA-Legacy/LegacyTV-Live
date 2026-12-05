@@ -450,6 +450,12 @@ class TvStore extends ChangeNotifier {
     _refreshTimer = null;
     _nextRefreshAt = null;
     _resolveGeneration++;
+    // 回看暂停期间保持当前位置；恢复后从冻结的位置继续计算播放时间，
+    // 不把应用在后台停留的墙上时间误算成已经播放的进度。
+    if (_playbackBase != null && _playbackStartedAt != null) {
+      _playbackBase = _playbackBase!.add(DateTime.now().difference(_playbackStartedAt!));
+      _playbackStartedAt = null;
+    }
     // 直播地址是短时令牌，后台期间不能在恢复时复用旧 URL。
     stream = null;
     _streamNeedsRestart = true;
@@ -463,7 +469,11 @@ class TvStore extends ChangeNotifier {
     _backgroundPaused = false;
     final base = _playbackBase;
     final started = _playbackStartedAt;
-    final playback = base == null ? null : base.add(DateTime.now().difference(started ?? DateTime.now()));
+    final playback = base == null ? null : base.add(started == null ? Duration.zero : DateTime.now().difference(started));
+    if (playback != null) {
+      _playbackBase = playback;
+      _playbackStartedAt = DateTime.now();
+    }
     _replayAfterResume = true;
     if (current != null) unawaited(resolveCurrent(playbackTime: playback));
   }

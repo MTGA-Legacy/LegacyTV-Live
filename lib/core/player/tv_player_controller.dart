@@ -175,11 +175,17 @@ class TvPlayerController extends ChangeNotifier {
         return;
       }
       if (player.isPlayable()) await player.pause();
+      state = TvPlaybackState.loading;
+      rendered = false;
+      notifyListeners();
       await refreshStream?.call();
       if (generation == _generation) {
         // TvStore 在刷新成功后会通知页面重建播放器。不要在这里把刚
         // 请求到的新地址覆盖成 error；失败时由 Store 保留旧流并继续重试。
         DiagnosticsStore.record('video_stall_refresh_requested', {});
+        if (!rendered && !_refreshRecoveryInFlight) {
+          _setError('视频画面停滞，等待重新连接', null, null);
+        }
       }
     } catch (error, stack) {
       if (generation == _generation) {
