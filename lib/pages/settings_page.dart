@@ -170,6 +170,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     '解码/输出帧率',
                     deepDiagnosticsEnabled ? '${player.videoDecodeFps.toStringAsFixed(1)} / ${player.videoOutputFps.toStringAsFixed(1)} fps' : '正式构建关闭',
                   ),
+                  if (deepDiagnosticsEnabled) ...[
+                    _statusItem('视频指标接口', player.videoMetricsSupported ? '可用' : '旧内核未提供有效帧率'),
+                    _statusItem('丢帧率', player.dropFrameRate.toStringAsFixed(1)),
+                    _statusItem('视频缓存', '${player.videoCachedPackets ?? 0} 包 / ${player.videoCachedBytes ?? 0} 字节'),
+                    _statusItem('音频缓存', '${player.audioCachedPackets ?? 0} 包 / ${player.audioCachedBytes ?? 0} 字节'),
+                    _statusItem('视频解码器', '${player.videoDecoder ?? '未知'}'),
+                  ],
                   _statusItem('HLS 清单失败', '${player.hlsProxy?.consecutiveManifestFailures ?? 0} 次连续失败'),
                   _statusItem('当前频道', store.current?.name ?? '未选择'),
                   _statusItem('当前节目', store.currentProgram?.title ?? '未获取'),

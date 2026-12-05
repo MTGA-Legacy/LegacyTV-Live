@@ -465,14 +465,25 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
     _callId += 1;
     int cid = _callId;
     FijkLog.i("$this invoke release #$cid");
-    if (isPlayable()) await stop();
-    _setValue(value.copyWith(state: FijkState.end));
-    await _nativeEventSubscription?.cancel();
-    _nativeEventSubscription = null;
-    _allInstance.remove(_playerId);
-    await FijkPlugin._releasePlayer(_playerId).then((_) {
-      FijkLog.i("$this invoke release #$cid -> done");
-    });
+    // stop() can fail when the native player is already transitioning to
+    // error/stopped. Native release must still run in that case; otherwise an
+    // old IJK instance may keep its audio thread alive after leaving the app.
+    try {
+      if (isPlayable()) await stop();
+    } catch (error) {
+      FijkLog.w("$this stop during release failed: $error");
+    } finally {
+      _setValue(value.copyWith(state: FijkState.end));
+      await _nativeEventSubscription?.cancel();
+      _nativeEventSubscription = null;
+      _allInstance.remove(_playerId);
+      try {
+        await FijkPlugin._releasePlayer(_playerId);
+        FijkLog.i("$this invoke release #$cid -> done");
+      } finally {
+        _playerId = -1;
+      }
+    }
   }
 
   /// Set player loop count

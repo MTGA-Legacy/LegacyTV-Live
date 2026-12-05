@@ -46,6 +46,14 @@ class TvPlayerController extends ChangeNotifier {
   double videoOutputFps = 0;
   int? videoCachedDurationMs;
   int? audioCachedDurationMs;
+  int? videoCachedBytes;
+  int? audioCachedBytes;
+  int? videoCachedPackets;
+  int? audioCachedPackets;
+  double dropFrameRate = 0;
+  int? videoDecoder;
+  int? seekLoadDurationMs;
+  bool _videoMetricsSupported = false;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
   String? _lastNativeEvent;
@@ -77,9 +85,14 @@ class TvPlayerController extends ChangeNotifier {
     return DateTime.now().difference(changedAt).inMilliseconds;
   }
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
+  /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；同时保留
+  /// 帧率诊断作为更底层证据，两个信号都由调试接口公开。
   bool get audioVideoStalled => audioRendered && videoStalled && !buffering;
+  bool get videoMetricsSupported => _videoMetricsSupported;
   bool get videoOutputStalled =>
-      _zeroVideoFpsSince != null && DateTime.now().difference(_zeroVideoFpsSince!) >= const Duration(seconds: 6);
+      _videoMetricsSupported &&
+      _zeroVideoFpsSince != null &&
+      DateTime.now().difference(_zeroVideoFpsSince!) >= const Duration(seconds: 6);
   int? get videoFpsStallAgeMs => _zeroVideoFpsSince == null ? null : DateTime.now().difference(_zeroVideoFpsSince!).inMilliseconds;
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
@@ -130,10 +143,19 @@ class TvPlayerController extends ChangeNotifier {
       videoOutputFps = (metrics['videoOutputFps'] as num?)?.toDouble() ?? 0;
       videoCachedDurationMs = (metrics['videoCachedDurationMs'] as num?)?.toInt();
       audioCachedDurationMs = (metrics['audioCachedDurationMs'] as num?)?.toInt();
-      // 旧版 IJK 的指标接口可能始终返回 0。只有视频位置也持续不变时，
-      // 才把它视为解码停滞，避免正常播放被误触发恢复流程。
+      videoCachedBytes = (metrics['videoCachedBytes'] as num?)?.toInt();
+      audioCachedBytes = (metrics['audioCachedBytes'] as num?)?.toInt();
+      videoCachedPackets = (metrics['videoCachedPackets'] as num?)?.toInt();
+      audioCachedPackets = (metrics['audioCachedPackets'] as num?)?.toInt();
+      dropFrameRate = (metrics['dropFrameRate'] as num?)?.toDouble() ?? 0;
+      videoDecoder = (metrics['videoDecoder'] as num?)?.toInt();
+      seekLoadDurationMs = (metrics['seekLoadDurationMs'] as num?)?.toInt();
+      // 以返回字段判断接口是否存在；帧率为 0 本身正是解码停滞的重要证据，
+      // 不能要求先出现一次正值，否则“有声无画”永远不会被识别。
+      _videoMetricsSupported =
+          _videoMetricsSupported || metrics.containsKey('videoOutputFps') || metrics.containsKey('videoDecodeFps');
       final noVideoFrames =
-          videoDecodeFps <= 0 && videoOutputFps <= 0 && (positionAgeMs ?? 0) >= 3000;
+          _videoMetricsSupported && videoRendered && videoDecodeFps <= 0 && videoOutputFps <= 0 && !buffering && (positionAgeMs ?? 0) >= 3000;
       if (noVideoFrames) {
         _zeroVideoFpsSince ??= DateTime.now();
       } else {
@@ -144,6 +166,14 @@ class TvPlayerController extends ChangeNotifier {
         'videoOutputFps': videoOutputFps,
         'videoCachedDurationMs': videoCachedDurationMs,
         'audioCachedDurationMs': audioCachedDurationMs,
+        'videoCachedBytes': videoCachedBytes,
+        'audioCachedBytes': audioCachedBytes,
+        'videoCachedPackets': videoCachedPackets,
+        'audioCachedPackets': audioCachedPackets,
+        'dropFrameRate': dropFrameRate,
+        'videoDecoder': videoDecoder,
+        'seekLoadDurationMs': seekLoadDurationMs,
+        'videoMetricsSupported': _videoMetricsSupported,
         'positionMs': currentPosition.inMilliseconds,
         'positionAgeMs': positionAgeMs,
         'buffering': buffering,
@@ -236,6 +266,18 @@ class TvPlayerController extends ChangeNotifier {
     _playRequestedAt = DateTime.now();
     firstVideoFrameDelayMs = null;
     _zeroVideoFpsSince = null;
+    _videoMetricsSupported = false;
+    videoDecodeFps = 0;
+    videoOutputFps = 0;
+    videoCachedDurationMs = null;
+    audioCachedDurationMs = null;
+    videoCachedBytes = null;
+    audioCachedBytes = null;
+    videoCachedPackets = null;
+    audioCachedPackets = null;
+    dropFrameRate = 0;
+    videoDecoder = null;
+    seekLoadDurationMs = null;
     _stallRecoveryInFlight = false;
     _lastNativeEvent = 'prepare';
     notifyListeners();
