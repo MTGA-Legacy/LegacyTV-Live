@@ -228,11 +228,6 @@ class _TvPageState extends State<TvPage> {
     }
   }
 
-  Future<bool> _onSystemBack() async {
-    _handleBack();
-    return false;
-  }
-
   Future<void> _switchChannel(int offset) async {
     if (store.channels.isEmpty) return;
     store.selectOffset(offset);
@@ -244,8 +239,11 @@ class _TvPageState extends State<TvPage> {
 
   @override
   Widget build(BuildContext context) {
-    return WillPopScope(
-      onWillPop: _onSystemBack,
+    return PopScope(
+      canPop: false,
+      onPopInvoked: (didPop) {
+        if (!didPop) _handleBack();
+      },
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Focus(
