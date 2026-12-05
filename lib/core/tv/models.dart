@@ -10,6 +10,8 @@ class TvChannel {
   final String logoUrl;
   final String cnlid;
   final String livePid;
+  /// 央视频接口按频道固定接受的清晰度档位。
+  final String preferredDefn;
   final int channelNumber;
 
   const TvChannel({
@@ -20,6 +22,7 @@ class TvChannel {
     this.logoUrl = '',
     required this.cnlid,
     this.livePid = '',
+    this.preferredDefn = 'fhd',
     required this.channelNumber,
   });
 
@@ -33,6 +36,7 @@ class TvChannel {
         'logoUrl': logoUrl,
         'cnlid': cnlid,
         'livePid': livePid,
+        'preferredDefn': preferredDefn,
         'channelNumber': channelNumber,
       };
 
@@ -44,6 +48,7 @@ class TvChannel {
         logoUrl: '${json['logoUrl'] ?? ''}',
         cnlid: '${json['cnlid'] ?? ''}',
         livePid: '${json['livePid'] ?? ''}',
+        preferredDefn: '${json['preferredDefn'] ?? 'fhd'}',
         channelNumber: int.tryParse('${json['channelNumber'] ?? 0}') ?? 0,
       );
 }

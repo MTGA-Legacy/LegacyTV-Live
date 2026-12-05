@@ -67,24 +67,27 @@ class LocalHlsProxy {
     final encryptionMethods = <String>{};
     for (final candidate in candidates) {
       try {
-        final upstreamRequest = await _client.getUrl(Uri.parse(candidate)).timeout(const Duration(seconds: 5));
-        upstreamRequest.headers.set(HttpHeaders.userAgentHeader, stream.headers['User-Agent'] ?? stream.headers['user-agent'] ?? 'qqlive');
-        upstreamRequest.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
-        upstreamRequest.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
-        final upstream = await upstreamRequest.close().timeout(const Duration(seconds: 8));
-        lastStatusCode = upstream.statusCode;
-        final body = await upstream.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
-          builder.add(chunk);
-          return builder;
-        }).then((builder) => builder.takeBytes());
-        if (upstream.statusCode != HttpStatus.ok) continue;
+        // 单个 CDN 节点不能占满短令牌窗口；3 秒无响应就切备用入口。
+        var fetched = await _fetchManifest(Uri.parse(candidate), stream);
+        lastStatusCode = fetched.statusCode;
+        if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) continue;
 
-        final manifest = utf8.decode(body, allowMalformed: true);
-        if (!manifest.trimLeft().startsWith('#EXTM3U')) continue;
+        // 官方地址有时是 master playlist。若把 master 中的 variant 直接
+        // 交给 IJK，variant 地址不会经过本地代理，短令牌过期后会出现“有
+        // 声无画面、十秒冻结”。这里拍平一层，只把媒体清单交给播放器。
+        final variant = _firstVariant(fetched.text, fetched.uri);
+        if (variant != null) {
+          fetched = await _fetchManifest(variant, stream);
+          lastStatusCode = fetched.statusCode;
+          if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) continue;
+        }
+
+        final manifest = fetched.text;
         encryptionMethods.addAll(RegExp(r'^#EXT-X-KEY:METHOD=([^,]+)', multiLine: true)
             .allMatches(manifest)
             .map((match) => match.group(1)!.trim()));
-        final sourceUri = Uri.parse(candidate);
+        final sourceUri = fetched.uri;
+        if (!manifest.split(RegExp(r'\r?\n')).any((line) => line.trim().isNotEmpty && !line.trim().startsWith('#'))) continue;
         final rewritten = manifest.split('\n').map((line) {
           final trimmed = line.trimRight();
           if (trimmed.isEmpty) return trimmed;
@@ -105,12 +108,13 @@ class LocalHlsProxy {
         request.response.write(rewritten);
         await request.response.close();
         manifestValid = true;
-        _recordManifest(success: true, statusCode: upstream.statusCode, startedAt: startedAt, keyMethods: encryptionMethods.toList());
+        _recordManifest(success: true, statusCode: fetched.statusCode, startedAt: startedAt, keyMethods: encryptionMethods.toList());
         DiagnosticsStore.record('hls_manifest', {
-          'statusCode': upstream.statusCode,
+          'statusCode': fetched.statusCode,
           'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
           'referenceCount': RegExp(r'^(?!#).+', multiLine: true).allMatches(manifest).length,
           'keyMethods': encryptionMethods.toList(growable: false),
+          'flattenedVariant': variant != null,
         });
         return;
       } catch (error) {
@@ -127,6 +131,32 @@ class LocalHlsProxy {
       'referenceCount': 0,
       'keyMethods': encryptionMethods.toList(growable: false),
     });
+  }
+
+  Future<_HlsManifest> _fetchManifest(Uri uri, TvStream stream) async {
+    final request = await _client.getUrl(uri).timeout(const Duration(seconds: 3));
+    request.headers.set(HttpHeaders.userAgentHeader, stream.headers['User-Agent'] ?? stream.headers['user-agent'] ?? 'qqlive');
+    request.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
+    request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
+    final response = await request.close().timeout(const Duration(seconds: 5));
+    final body = await response.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
+      builder.add(chunk);
+      return builder;
+    }).then((builder) => builder.takeBytes());
+    return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), uri);
+  }
+
+  Uri? _firstVariant(String text, Uri base) {
+    final lines = text.split(RegExp(r'\r?\n'));
+    for (var index = 0; index < lines.length; index++) {
+      if (!lines[index].trim().startsWith('#EXT-X-STREAM-INF')) continue;
+      for (var next = index + 1; next < lines.length; next++) {
+        final value = lines[next].trim();
+        if (value.isEmpty || value.startsWith('#')) continue;
+        return base.resolve(value);
+      }
+    }
+    return null;
   }
 
   void _recordManifest({required bool success, required int statusCode, required DateTime startedAt, String? reason, List<String> keyMethods = const []}) {
@@ -157,4 +187,12 @@ class LocalHlsProxy {
     _server = null;
     _client.close(force: true);
   }
+}
+
+class _HlsManifest {
+  final int statusCode;
+  final String text;
+  final Uri uri;
+
+  const _HlsManifest(this.statusCode, this.text, this.uri);
 }

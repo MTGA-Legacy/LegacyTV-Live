@@ -171,12 +171,9 @@ class TvPlayerController extends ChangeNotifier {
       if (player.isPlayable()) await player.pause();
       await refreshStream?.call();
       if (generation == _generation) {
-        try {
-          if (player.isPlayable()) await player.stop();
-        } catch (_) {
-          // Release on application exit remains responsible for final cleanup.
-        }
-        _setError('视频画面停滞，重新获取播放地址失败');
+        // TvStore 在刷新成功后会通知页面重建播放器。不要在这里把刚
+        // 请求到的新地址覆盖成 error；失败时由 Store 保留旧流并继续重试。
+        DiagnosticsStore.record('video_stall_refresh_requested', {});
       }
     } catch (error, stack) {
       if (generation == _generation) {
@@ -378,7 +375,7 @@ class TvPlayerController extends ChangeNotifier {
       rendered = false;
       notifyListeners();
       await refreshStream?.call();
-      if (generation == _generation) _setError('直播流结束，重新获取地址失败');
+      if (generation == _generation) DiagnosticsStore.record('live_stream_refresh_requested', {});
     } catch (error, stack) {
       if (generation == _generation) _setError('直播流结束后恢复失败', error, stack);
     } finally {
@@ -463,6 +460,12 @@ class TvPlayerController extends ChangeNotifier {
 
   Future<void> _releasePlayer() async {
     await _backgroundPauseFuture;
+    // 不让一个仍在 prepareAsync 的旧任务跨过 release 继续创建音频轨道。
+    try {
+      await _queue.timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // 队列中的 prepare 失败不应阻止最终 release。
+    }
     await _positionSubscription?.cancel();
     _positionSubscription = null;
     await _bufferStateSubscription?.cancel();
@@ -471,7 +474,20 @@ class TvPlayerController extends ChangeNotifier {
     _bufferPercentSubscription = null;
     player.removeListener(_onPlayerChanged);
     try {
-      if (player.state != FijkState.idle && player.state != FijkState.end && player.state != FijkState.initialized) {
+      // Android 4.4 的 stop/release 有异步音频尾巴，先静音可避免返回键
+      // 退出后旧 IJK 实例继续出声，重新进入时与新实例叠加。
+      try {
+        await player.setVolume(0);
+      } catch (_) {
+        // idle 状态的旧 native 实现可能拒绝 setVolume，继续释放资源。
+      }
+      if (player.state == FijkState.asyncPreparing) {
+        try {
+          await player.reset();
+        } catch (_) {
+          // release below remains the final native cleanup.
+        }
+      } else if (player.state != FijkState.idle && player.state != FijkState.end && player.state != FijkState.initialized) {
         await player.stop();
       }
     } catch (error) {

@@ -70,9 +70,8 @@ class YangshipinProvider implements TvProvider {
 
   @override
   Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
-    final playbackSeconds = playbackTime == null
-        ? DateTime.now().millisecondsSinceEpoch ~/ 1000 - 35
-        : playbackTime.millisecondsSinceEpoch ~/ 1000;
+    // 直播从当前窗口开始；now-35 会让播放器在短时移窗口读完后冻结。
+    final playbackSeconds = playbackTime == null ? 0 : playbackTime.millisecondsSinceEpoch ~/ 1000;
     final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
     if (bk != null) return bk;
     // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
@@ -92,7 +91,7 @@ class YangshipinProvider implements TvProvider {
         'app_version': _bkAppVersionCode,
         'caplv': '1',
         'cmd': '2',
-        'defn': quality == TvQuality.high ? 'fhd' : 'hd',
+        'defn': _defnFor(channel, quality),
         'device': 'iPhone',
         'encryptVer': '4.2',
         'getpreviewinfo': '0',
@@ -147,12 +146,17 @@ class YangshipinProvider implements TvProvider {
       final urls = <String>[];
       final primary = '${payload['playurl'] ?? ''}'.trim();
       if (primary.isNotEmpty) urls.add(primary);
-      final backups = payload['backurl_list'];
+      final backups = payload['backurl_list'] ?? payload['backurlList'] ?? payload['backurl'];
       if (backups is List) {
         for (final item in backups) {
           final url = item is String ? item : item is Map ? '${item['url'] ?? item['playurl'] ?? ''}' : '';
           if (url.trim().isNotEmpty) urls.add(url.trim());
         }
+      } else if (backups is String) {
+        urls.addAll(backups.split(RegExp(r'[;,]')).map((item) => item.trim()).where((item) => item.isNotEmpty));
+      } else if (backups is Map) {
+        final url = '${backups['url'] ?? backups['playurl'] ?? ''}'.trim();
+        if (url.isNotEmpty) urls.add(url);
       }
       final unique = urls.where(_isAllowedPlaybackUrl).toSet().toList();
       unique.sort((a, b) => _bkUrlScore(a).compareTo(_bkUrlScore(b)));
@@ -162,7 +166,7 @@ class YangshipinProvider implements TvProvider {
         'iretcode': '${payload['iretcode'] ?? ''}',
         'encrypt': encryption,
         'hasPrimaryUrl': primary.isNotEmpty,
-        'backupCount': backups is List ? backups.length : 0,
+        'backupCount': backups is List ? backups.length : backups is String ? backups.split(RegExp(r'[;,]')).where((item) => item.trim().isNotEmpty).length : backups is Map ? 1 : 0,
         'candidateCount': unique.length,
       });
       if (unique.isEmpty) {
@@ -177,7 +181,7 @@ class YangshipinProvider implements TvProvider {
         candidates: unique,
         headers: const {'User-Agent': 'qqlive', 'Referer': 'https://live.cctv.cn/'},
         expiresAt: DateTime.now().add(Duration(seconds: catchup ? 45 : 12)),
-        playbackTime: DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000),
+        playbackTime: catchup ? DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000) : null,
         catchup: catchup,
         encrypted: encryption != 0,
         source: 'bkliveinfo',
@@ -394,6 +398,12 @@ class YangshipinProvider implements TvProvider {
     return 4;
   }
 
+  static String _defnFor(TvChannel channel, TvQuality quality) {
+    // shd 频道没有 hd 档位，标准质量也必须保留 shd 才能通过官方校验。
+    if (channel.preferredDefn == 'shd') return 'shd';
+    return quality == TvQuality.high ? channel.preferredDefn : 'hd';
+  }
+
   Future<_AuthResult?> _authenticate(TvChannel channel, String guid) async {
     final requestStartedAt = DateTime.now();
     final values = <String, dynamic>{
@@ -480,7 +490,7 @@ class YangshipinProvider implements TvProvider {
       'channel': 'ysp_tx',
       'cmd': '2',
       'cnlid': channel.cnlid,
-      'defn': quality == TvQuality.high ? 'fhd' : 'hd',
+      'defn': _defnFor(channel, quality),
       'devid': 'devid',
       'dtype': '1',
       'encryptVer': '8.1',
@@ -634,30 +644,71 @@ class YangshipinProvider implements TvProvider {
     return TvProgram(title: title.trim(), start: start, end: end, group: group);
   }
 
+  // 频道编号、livePid 和 preferredDefn 来自央视频公开频道表。
+  // 未登录的 VIP 频道不放入匿名列表，否则接口会返回 iretcode=25。
   static const _channels = <TvChannel>[
-    TvChannel(id: 'cctv1', name: 'CCTV-1 综合', alias: 'CCTV1', cnlid: '2024078201', livePid: '600001859', channelNumber: 1),
-    TvChannel(id: 'cctv2', name: 'CCTV-2 财经', alias: 'CCTV2', cnlid: '2024075401', livePid: '600001800', channelNumber: 2),
-    TvChannel(id: 'cctv3', name: 'CCTV-3 综艺', alias: 'CCTV3', cnlid: '2024068501', livePid: '600001801', channelNumber: 3),
-    TvChannel(id: 'cctv4', name: 'CCTV-4 中文国际', alias: 'CCTV4', cnlid: '2029797101', livePid: '600001814', channelNumber: 4),
-    TvChannel(id: 'cctv5', name: 'CCTV-5 体育', alias: 'CCTV5', cnlid: '2024078401', livePid: '600001818', channelNumber: 5),
-    TvChannel(id: 'cctv5p', name: 'CCTV-5+ 体育赛事', alias: 'CCTV5P', cnlid: '2024078001', livePid: '600001817', channelNumber: 6),
-    TvChannel(id: 'cctv6', name: 'CCTV-6 电影', alias: 'CCTV6', cnlid: '2013693901', livePid: '600108442', channelNumber: 7),
-    TvChannel(id: 'cctv7', name: 'CCTV-7 国防军事', alias: 'CCTV7', cnlid: '2024072001', livePid: '600004092', channelNumber: 8),
-    TvChannel(id: 'cctv8', name: 'CCTV-8 电视剧', alias: 'CCTV8', cnlid: '2029793001', livePid: '600001803', channelNumber: 9),
-    TvChannel(id: 'cctv9', name: 'CCTV-9 纪录', alias: 'CCTV9', cnlid: '2024078601', livePid: '600004078', channelNumber: 10),
-    TvChannel(id: 'cctv10', name: 'CCTV-10 科教', alias: 'CCTV10', cnlid: '2024078701', livePid: '600001805', channelNumber: 11),
-    TvChannel(id: 'cctv11', name: 'CCTV-11 戏曲', alias: 'CCTV11', cnlid: '2027248701', livePid: '600001806', channelNumber: 12),
-    TvChannel(id: 'cctv12', name: 'CCTV-12 社会与法', alias: 'CCTV12', cnlid: '2027248801', livePid: '600001807', channelNumber: 13),
-    TvChannel(id: 'cctv13', name: 'CCTV-13 新闻', alias: 'CCTV13', cnlid: '2029797201', livePid: '600001811', channelNumber: 14),
-    TvChannel(id: 'cctv14', name: 'CCTV-14 少儿', alias: 'CCTV14', cnlid: '2027248901', livePid: '600001809', channelNumber: 15),
-    TvChannel(id: 'cctv15', name: 'CCTV-15 音乐', alias: 'CCTV15', cnlid: '2027249001', livePid: '600001815', channelNumber: 16),
-    TvChannel(id: 'cctv16', name: 'CCTV-16 奥林匹克', alias: 'CCTV16', cnlid: '2027249101', livePid: '600098637', channelNumber: 17),
-    TvChannel(id: 'cctv17', name: 'CCTV-17 农业农村', alias: 'CCTV17', cnlid: '2027249401', livePid: '600001810', channelNumber: 18),
-    TvChannel(id: 'beijing', name: '北京卫视', group: '卫视', livePid: '600002309', cnlid: '2024052703', channelNumber: 21),
-    TvChannel(id: 'dongfang', name: '东方卫视', group: '卫视', livePid: '600002483', cnlid: '2024054503', channelNumber: 22),
-    TvChannel(id: 'hunan', name: '湖南卫视', group: '卫视', livePid: '600002475', cnlid: '2024054803', channelNumber: 23),
-    TvChannel(id: 'zhejiang', name: '浙江卫视', group: '卫视', livePid: '600002520', cnlid: '2024054703', channelNumber: 24),
-    TvChannel(id: 'guangdong', name: '广东卫视', group: '卫视', livePid: '600002485', cnlid: '2024060903', channelNumber: 25),
+    TvChannel(id: 'cctv1', name: 'CCTV1 综合', cnlid: '2024078201', livePid: '600001859', channelNumber: 1),
+    TvChannel(id: 'cctv2', name: 'CCTV2 财经', cnlid: '2024075401', livePid: '600001800', channelNumber: 2),
+    TvChannel(id: 'cctv3', name: 'CCTV3 综艺', cnlid: '2024068501', livePid: '600001801', channelNumber: 3),
+    TvChannel(id: 'cctv4', name: 'CCTV4 中文国际', cnlid: '2029797101', livePid: '600001814', channelNumber: 4),
+    TvChannel(id: 'cctv5', name: 'CCTV5 体育', cnlid: '2024078401', livePid: '600001818', channelNumber: 5),
+    TvChannel(id: 'cctv5p', name: 'CCTV5+ 体育赛事', cnlid: '2024078001', livePid: '600001817', channelNumber: 6),
+    TvChannel(id: 'cctv6', name: 'CCTV6 电影', cnlid: '2013693901', livePid: '600108442', channelNumber: 7),
+    TvChannel(id: 'cctv7', name: 'CCTV7 国防军事', cnlid: '2024072001', livePid: '600004092', channelNumber: 8),
+    TvChannel(id: 'cctv8', name: 'CCTV8 电视剧', cnlid: '2029793001', livePid: '600001803', channelNumber: 9),
+    TvChannel(id: 'cctv9', name: 'CCTV9 纪录', cnlid: '2024078601', livePid: '600004078', channelNumber: 10),
+    TvChannel(id: 'cctv10', name: 'CCTV10 科教', cnlid: '2024078701', livePid: '600001805', channelNumber: 11),
+    TvChannel(id: 'cctv11', name: 'CCTV11 戏曲', cnlid: '2027248701', livePid: '600001806', channelNumber: 12),
+    TvChannel(id: 'cctv12', name: 'CCTV12 社会与法', cnlid: '2027248801', livePid: '600001807', channelNumber: 13),
+    TvChannel(id: 'cctv13', name: 'CCTV13 新闻', cnlid: '2029797201', livePid: '600001811', channelNumber: 14),
+    TvChannel(id: 'cctv14', name: 'CCTV14 少儿', cnlid: '2027248901', livePid: '600001809', channelNumber: 15),
+    TvChannel(id: 'cctv15', name: 'CCTV15 音乐', cnlid: '2027249001', livePid: '600001815', channelNumber: 16),
+    TvChannel(id: 'cctv16', name: 'CCTV16 奥林匹克', cnlid: '2027249101', livePid: '600098637', channelNumber: 17),
+    TvChannel(id: 'cctv16-4k', name: 'CCTV16 4K', cnlid: '2027249301', livePid: '600099502', channelNumber: 18),
+    TvChannel(id: 'cctv17', name: 'CCTV17 农业农村', cnlid: '2027249401', livePid: '600001810', channelNumber: 19),
+    TvChannel(id: 'cctv4k', name: 'CCTV4K 超高清', cnlid: '2029810301', livePid: '600002264', channelNumber: 20),
+    TvChannel(id: 'cctv8k', name: 'CCTV8K 超高清', cnlid: '2026774101', livePid: '600156816', channelNumber: 21),
+    TvChannel(id: 'cgtn', name: 'CGTN', group: '国际', cnlid: '2024181701', livePid: '600014550', channelNumber: 22),
+    TvChannel(id: 'cgtn-french', name: 'CGTN 法语', group: '国际', cnlid: '2024181801', livePid: '600084704', channelNumber: 23),
+    TvChannel(id: 'cgtn-russian', name: 'CGTN 俄语', group: '国际', cnlid: '2024181901', livePid: '600084758', channelNumber: 24),
+    TvChannel(id: 'cgtn-arabic', name: 'CGTN 阿拉伯语', group: '国际', cnlid: '2024182001', livePid: '600084782', channelNumber: 25),
+    TvChannel(id: 'cgtn-spanish', name: 'CGTN 西班牙语', group: '国际', cnlid: '2024182101', livePid: '600084744', channelNumber: 26),
+    TvChannel(id: 'cgtn-documentary', name: 'CGTN 纪录', group: '国际', cnlid: '2024182301', livePid: '600084781', channelNumber: 27),
+    TvChannel(id: 'cctv-fyjc', name: 'CCTV 风云剧场', cnlid: '2025637103', livePid: '600099658', preferredDefn: 'shd', channelNumber: 28),
+    TvChannel(id: 'cctv-dyjc', name: 'CCTV 第一剧场', cnlid: '2026874203', livePid: '600099655', preferredDefn: 'shd', channelNumber: 29),
+    TvChannel(id: 'cctv-hjjc', name: 'CCTV 怀旧剧场', cnlid: '2026874303', livePid: '600099620', preferredDefn: 'shd', channelNumber: 30),
+    TvChannel(id: 'beijing', name: '北京卫视', group: '卫视', cnlid: '2024052703', livePid: '600002309', channelNumber: 31),
+    TvChannel(id: 'jiangsu', name: '江苏卫视', group: '卫视', cnlid: '2024171103', livePid: '600002521', channelNumber: 32),
+    TvChannel(id: 'dongfang', name: '东方卫视', group: '卫视', cnlid: '2024054503', livePid: '600002483', channelNumber: 33),
+    TvChannel(id: 'zhejiang', name: '浙江卫视', group: '卫视', cnlid: '2024054703', livePid: '600002520', channelNumber: 34),
+    TvChannel(id: 'hunan', name: '湖南卫视', group: '卫视', cnlid: '2024054803', livePid: '600002475', channelNumber: 35),
+    TvChannel(id: 'hubei', name: '湖北卫视', group: '卫视', cnlid: '2024171203', livePid: '600002508', channelNumber: 36),
+    TvChannel(id: 'guangdong', name: '广东卫视', group: '卫视', cnlid: '2024060903', livePid: '600002485', channelNumber: 37),
+    TvChannel(id: 'guangxi', name: '广西卫视', group: '卫视', cnlid: '2024060703', livePid: '600002509', channelNumber: 38),
+    TvChannel(id: 'heilongjiang', name: '黑龙江卫视', group: '卫视', cnlid: '2029797003', livePid: '600002498', channelNumber: 39),
+    TvChannel(id: 'hainan', name: '海南卫视', group: '卫视', cnlid: '2024055603', livePid: '600002506', channelNumber: 40),
+    TvChannel(id: 'chongqing', name: '重庆卫视', group: '卫视', cnlid: '2024061103', livePid: '600002531', channelNumber: 41),
+    TvChannel(id: 'shenzhen', name: '深圳卫视', group: '卫视', cnlid: '2024061303', livePid: '600002481', channelNumber: 42),
+    TvChannel(id: 'sichuan', name: '四川卫视', group: '卫视', cnlid: '2024061403', livePid: '600002516', channelNumber: 43),
+    TvChannel(id: 'henan', name: '河南卫视', group: '卫视', cnlid: '2029797303', livePid: '600002525', channelNumber: 44),
+    TvChannel(id: 'fujian', name: '东南卫视', group: '卫视', cnlid: '2024061503', livePid: '600002484', channelNumber: 45),
+    TvChannel(id: 'guizhou', name: '贵州卫视', group: '卫视', cnlid: '2024061603', livePid: '600002490', channelNumber: 46),
+    TvChannel(id: 'jiangxi', name: '江西卫视', group: '卫视', cnlid: '2024061703', livePid: '600002503', channelNumber: 47),
+    TvChannel(id: 'liaoning', name: '辽宁卫视', group: '卫视', cnlid: '2024171303', livePid: '600002505', channelNumber: 48),
+    TvChannel(id: 'anhui', name: '安徽卫视', group: '卫视', cnlid: '2024171403', livePid: '600002532', channelNumber: 49),
+    TvChannel(id: 'hebei', name: '河北卫视', group: '卫视', cnlid: '2024171503', livePid: '600002493', channelNumber: 50),
+    TvChannel(id: 'shandong', name: '山东卫视', group: '卫视', cnlid: '2029787903', livePid: '600002513', channelNumber: 51),
+    TvChannel(id: 'tianjin', name: '天津卫视', group: '卫视', cnlid: '2019927003', livePid: '600152137', channelNumber: 52),
+    TvChannel(id: 'jilin', name: '吉林卫视', group: '卫视', cnlid: '2025561503', livePid: '600190405', channelNumber: 53),
+    TvChannel(id: 'shaanxi', name: '陕西卫视', group: '卫视', cnlid: '2029795103', livePid: '600190400', channelNumber: 54),
+    TvChannel(id: 'ningxia', name: '宁夏卫视', group: '卫视', cnlid: '2025608503', livePid: '600190737', channelNumber: 55),
+    TvChannel(id: 'inner-mongolia', name: '内蒙古卫视', group: '卫视', cnlid: '2025561203', livePid: '600190401', channelNumber: 56),
+    TvChannel(id: 'yunnan', name: '云南卫视', group: '卫视', cnlid: '2025561303', livePid: '600190402', channelNumber: 57),
+    TvChannel(id: 'shanxi', name: '山西卫视', group: '卫视', cnlid: '2025560803', livePid: '600190407', channelNumber: 58),
+    TvChannel(id: 'qinghai', name: '青海卫视', group: '卫视', cnlid: '2025559103', livePid: '600190406', channelNumber: 59),
+    TvChannel(id: 'tibet', name: '西藏卫视', group: '卫视', cnlid: '2025558003', livePid: '600190403', channelNumber: 60),
+    TvChannel(id: 'cetv1', name: 'CETV1', group: '教育', cnlid: '2022823801', livePid: '600171827', channelNumber: 61),
+    TvChannel(id: 'xinjiang', name: '新疆卫视', group: '卫视', cnlid: '2019927403', livePid: '600152138', channelNumber: 62),
   ];
 }
 
