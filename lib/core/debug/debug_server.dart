@@ -8,6 +8,7 @@ import 'package:shelf_router/shelf_router.dart';
 
 import '../log/logger.dart';
 import '../player/tv_player_controller.dart';
+import '../tv/models.dart';
 import '../tv/tv_store.dart';
 import 'diagnostics.dart';
 
