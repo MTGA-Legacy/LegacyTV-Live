@@ -211,7 +211,7 @@ class YangshipinProvider implements TvProvider {
         'candidateCount': unique.length,
       });
       if (unique.isEmpty) {
-        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, encryption == 0 ? 'empty' : 'encrypted_without_url', 0, details: {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, encryption == 0 ? 'empty' : 'encrypted_without_url', candidateCount: 0, details: {
           'quality': quality.key,
           'defn': defn,
           'iretcode': iretcode,
@@ -221,7 +221,7 @@ class YangshipinProvider implements TvProvider {
         _logger.warning('${channel.name} bkliveinfo 没有可用播放地址（encrypt=$encryption）');
         return null;
       }
-      _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'ok', unique.length, details: {
+      _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'ok', candidateCount: unique.length, details: {
         'quality': quality.key,
         'defn': defn,
         'iretcode': iretcode,
@@ -283,7 +283,7 @@ class YangshipinProvider implements TvProvider {
             .post(Uri.parse(_liveInfoUri), headers: headers, body: jsonEncode(request))
             .timeout(const Duration(seconds: 15));
         if (response.statusCode != 200) {
-          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt!, 'http_error', details: {'quality': quality.key, 'defn': defn, 'stage': 'stream'});
+          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'http_error', details: {'quality': quality.key, 'defn': defn, 'stage': 'stream'});
           _logger.warning('${channel.name} get_live_info HTTP ${response.statusCode}（第 $attempt 次）');
           continue;
         }
@@ -297,7 +297,7 @@ class YangshipinProvider implements TvProvider {
           'endpoint': 'get_live_info',
           'phase': 'stream',
           'statusCode': response.statusCode,
-          'elapsedMs': DateTime.now().difference(streamRequestStartedAt!).inMilliseconds,
+          'elapsedMs': DateTime.now().difference(streamRequestStartedAt).inMilliseconds,
           'quality': quality.key,
           'defn': defn,
           'iretcode': code,
@@ -308,11 +308,11 @@ class YangshipinProvider implements TvProvider {
           'candidateCount': allowed ? 1 : 0,
         });
         if (url.isNotEmpty && allowed && code == '0') {
-          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt!, 'ok', 1, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption});
+          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'ok', candidateCount: 1, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption});
           _logger.info('${channel.name} 已获取直播地址（encrypt=$encryption）');
           return TvStream(url: url, headers: const {'Referer': _referer}, encrypted: encryption != 0, source: 'get_live_info');
         }
-        _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt!, 'rejected', allowed ? 1 : 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
+        _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'rejected', candidateCount: allowed ? 1 : 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');
       } catch (error, stack) {
         final startedAt = streamRequestStartedAt ?? requestStartedAt;
@@ -653,7 +653,7 @@ class YangshipinProvider implements TvProvider {
         return const [];
       }
       final programs = _parsePrograms(response.bodyBytes, channel.group);
-      _recordHttp('program', response.statusCode, requestStartedAt, programs.isEmpty ? 'empty' : 'ok', programs.length);
+      _recordHttp('program', response.statusCode, requestStartedAt, programs.isEmpty ? 'empty' : 'ok', candidateCount: programs.length);
       _logger.info('${channel.name} 节目单已加载 ${programs.length} 项');
       return programs;
     } catch (error, stack) {
@@ -663,7 +663,7 @@ class YangshipinProvider implements TvProvider {
     }
   }
 
-  void _recordHttp(String endpoint, int? statusCode, DateTime startedAt, String parseResult, [int? candidateCount], {Map<String, dynamic>? details}) {
+  void _recordHttp(String endpoint, int? statusCode, DateTime startedAt, String parseResult, {int? candidateCount, Map<String, dynamic>? details}) {
     DiagnosticsStore.record('http_request', {
       'endpoint': endpoint,
       'stage': endpoint,
