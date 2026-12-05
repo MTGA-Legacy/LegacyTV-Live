@@ -139,7 +139,7 @@ class LocalHlsProxy {
     request.headers.set(HttpHeaders.userAgentHeader, stream.headers['User-Agent'] ?? stream.headers['user-agent'] ?? 'qqlive');
     request.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
     request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
-    final response = await request.close().timeout(const Duration(seconds: 5));
+    final response = await request.close().timeout(const Duration(seconds: 3));
     final body = await response.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
       builder.add(chunk);
       return builder;
