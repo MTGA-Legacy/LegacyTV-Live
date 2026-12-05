@@ -241,6 +241,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         catchup: catchup,
         encrypted: encryption != 0,
         source: 'bkliveinfo',
+        quality: quality,
       );
     } catch (error, stack) {
       _recordHttp('bkliveinfo', null, requestStartedAt, 'exception', details: {'quality': quality.key, 'defn': defn});
@@ -313,7 +314,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         if (url.isNotEmpty && allowed && code == '0') {
           _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'ok', candidateCount: 1, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption});
           _logger.info('${channel.name} 已获取直播地址（encrypt=$encryption）');
-          return TvStream(url: url, headers: const {'Referer': _referer}, encrypted: encryption != 0, source: 'get_live_info');
+          return TvStream(url: url, headers: const {'Referer': _referer}, encrypted: encryption != 0, source: 'get_live_info', quality: quality);
         }
         _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'rejected', candidateCount: allowed ? 1 : 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');

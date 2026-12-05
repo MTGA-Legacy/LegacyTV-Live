@@ -38,6 +38,7 @@ class TvPlayerController extends ChangeNotifier {
   bool _completionReported = false;
   bool _liveStreamEnded = false;
   bool _bufferingState = false;
+  DateTime? _bufferingSince;
   bool _stallRecoveryInFlight = false;
   DateTime? _zeroVideoFpsSince;
   DateTime? _playRequestedAt;
@@ -84,6 +85,7 @@ class TvPlayerController extends ChangeNotifier {
     if (changedAt == null) return null;
     return DateTime.now().difference(changedAt).inMilliseconds;
   }
+  int? get bufferingAgeMs => _bufferingSince == null ? null : DateTime.now().difference(_bufferingSince!).inMilliseconds;
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
   /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；因此同时
   /// 使用位置停滞和原生视频输出帧率停滞两个信号。
@@ -116,6 +118,11 @@ class TvPlayerController extends ChangeNotifier {
     _positionSubscription = player.onCurrentPosUpdate.listen(_onPositionUpdate);
     _bufferStateSubscription = player.onBufferStateUpdate.listen((buffering) {
       _bufferingState = buffering;
+      if (buffering) {
+        _bufferingSince ??= DateTime.now();
+      } else {
+        _bufferingSince = null;
+      }
       DiagnosticsStore.record('buffer_state', {'buffering': buffering});
       if (!_disposed && !_backgroundPaused) notifyListeners();
     });
@@ -182,7 +189,8 @@ class TvPlayerController extends ChangeNotifier {
         'positionAgeMs': positionAgeMs,
         'buffering': buffering,
       });
-      if (videoOutputStalled && autoRetry) await _recoverVideoStall();
+      final prolongedBuffering = rendered && bufferingAgeMs != null && bufferingAgeMs! >= 8000;
+      if ((videoOutputStalled || prolongedBuffering) && autoRetry) await _recoverVideoStall();
       if (!_disposed) notifyListeners();
     } catch (error) {
       _logger.warning('读取 IJK 视频指标失败（${error.runtimeType}）');
@@ -265,6 +273,7 @@ class TvPlayerController extends ChangeNotifier {
     _completionReported = false;
     _liveStreamEnded = false;
     _bufferingState = false;
+    _bufferingSince = null;
     _lastPosition = Duration.zero;
     _lastPositionChangedAt = DateTime.now();
     _playRequestedAt = DateTime.now();
@@ -307,7 +316,8 @@ class TvPlayerController extends ChangeNotifier {
     await player.setOption(FijkOption.formatCategory, 'referer', referer);
     await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
     if (generation != _generation) return;
-    final proxyUrl = !stream.catchup && _candidateIndex == 0 ? hlsProxy?.playlistUrl : null;
+    // 所有直播候选都经过代理，备用 CDN 的短时令牌也能随清单续期。
+    final proxyUrl = !stream.catchup ? hlsProxy?.playlistUrlFor(_candidateIndex) : null;
     await player.setDataSource(proxyUrl ?? currentUrl);
     if (generation != _generation) return;
     await player.prepareAsync();

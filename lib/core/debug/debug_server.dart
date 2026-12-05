@@ -133,6 +133,7 @@ class DebugServer {
       'currentPositionMs': player.currentPosition.inMilliseconds,
       'bufferPositionMs': player.bufferPosition.inMilliseconds,
       'positionAgeMs': player.positionAgeMs,
+      'bufferingAgeMs': player.bufferingAgeMs,
       'videoStalled': player.videoStalled,
       'audioVideoStalled': player.audioVideoStalled,
       'videoDecodeFps': player.videoDecodeFps,

@@ -71,6 +71,7 @@ class TvStream {
   final bool catchup;
   final bool encrypted;
   final String source;
+  final TvQuality quality;
 
   const TvStream({
     required this.url,
@@ -81,6 +82,7 @@ class TvStream {
     this.catchup = false,
     this.encrypted = false,
     this.source = '',
+    this.quality = TvQuality.high,
   });
 
   Map<String, dynamic> toJson() => {
@@ -92,6 +94,7 @@ class TvStream {
         'catchup': catchup,
         'encrypted': encrypted,
         'source': source,
+        'quality': quality.key,
       };
 
   factory TvStream.fromJson(Map<String, dynamic> json) => TvStream(
@@ -105,6 +108,7 @@ class TvStream {
         catchup: json['catchup'] == true,
         encrypted: json['encrypted'] == true,
         source: '${json['source'] ?? ''}',
+        quality: TvQualityLabel.fromKey('${json['quality'] ?? ''}'),
       );
 }
 

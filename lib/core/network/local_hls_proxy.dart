@@ -26,6 +26,7 @@ class LocalHlsProxy {
   int? lastManifestDurationMs;
   DateTime? lastManifestAt;
   DateTime? lastManifestSuccessAt;
+  int? lastCandidateIndex;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -36,11 +37,14 @@ class LocalHlsProxy {
         'lastManifestDurationMs': lastManifestDurationMs,
         'lastManifestAt': lastManifestAt?.toIso8601String(),
         'lastManifestSuccessAt': lastManifestSuccessAt?.toIso8601String(),
+        'lastCandidateIndex': lastCandidateIndex,
       };
 
   LocalHlsProxy({required this.store});
 
-  String? get playlistUrl => _server == null ? null : 'http://127.0.0.1:${_server!.port}/live.m3u8';
+  String? get playlistUrl => playlistUrlFor(0);
+
+  String? playlistUrlFor(int candidateIndex) => _server == null ? null : 'http://127.0.0.1:${_server!.port}/live.m3u8?candidate=$candidateIndex';
 
   Future<void> start() {
     if (_server != null) return Future<void>.value();
@@ -79,7 +83,11 @@ class LocalHlsProxy {
       return;
     }
 
-    final candidates = stream.candidates.isEmpty ? <String>[stream.url] : stream.candidates;
+    final allCandidates = stream.candidates.isEmpty ? <String>[stream.url] : stream.candidates;
+    final requestedIndex = int.tryParse(request.uri.queryParameters['candidate'] ?? '0') ?? 0;
+    final startIndex = requestedIndex.clamp(0, allCandidates.length - 1).toInt();
+    lastCandidateIndex = startIndex;
+    final candidates = <String>[...allCandidates.skip(startIndex), ...allCandidates.take(startIndex)];
     final startedAt = DateTime.now();
     var lastStatusCode = HttpStatus.badGateway;
     var manifestValid = false;
@@ -94,7 +102,7 @@ class LocalHlsProxy {
         // 官方地址有时是 master playlist。若把 master 中的 variant 直接
         // 交给 IJK，variant 地址不会经过本地代理，短令牌过期后会出现“有
         // 声无画面、十秒冻结”。这里拍平一层，只把媒体清单交给播放器。
-        final variant = _firstVariant(fetched.text, fetched.uri);
+        final variant = _firstVariant(fetched.text, fetched.uri, stream.quality);
         if (variant != null) {
           fetched = await _fetchManifest(variant, stream);
           lastStatusCode = fetched.statusCode;
@@ -161,7 +169,7 @@ class LocalHlsProxy {
     final body = await response.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
       builder.add(chunk);
       return builder;
-    }).then((builder) => builder.takeBytes());
+    }).timeout(const Duration(seconds: 3)).then((builder) => builder.takeBytes());
     // 相对分片必须以最终重定向地址为基址。使用请求前的地址会让 CDN
     // 重定向后的 playlist 解析到错误主机，表现为有声无画面或持续卡顿。
     var effectiveUri = uri;
@@ -171,17 +179,25 @@ class LocalHlsProxy {
     return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), effectiveUri);
   }
 
-  Uri? _firstVariant(String text, Uri base) {
+  Uri? _firstVariant(String text, Uri base, TvQuality quality) {
     final lines = text.split(RegExp(r'\r?\n'));
+    Uri? fallback;
     for (var index = 0; index < lines.length; index++) {
       if (!lines[index].trim().startsWith('#EXT-X-STREAM-INF')) continue;
+      final attributes = lines[index].trim();
       for (var next = index + 1; next < lines.length; next++) {
         final value = lines[next].trim();
         if (value.isEmpty || value.startsWith('#')) continue;
-        return _resolvePlaylistUri(base, value);
+        final uri = _resolvePlaylistUri(base, value);
+        fallback ??= uri;
+        final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
+        final height = int.tryParse(resolution?.group(2) ?? '');
+        final matchesQuality = quality == TvQuality.high ? (height == null || height >= 900) : (height != null && height < 900);
+        if (matchesQuality) return uri;
+        break;
       }
     }
-    return null;
+    return fallback;
   }
 
   Uri _resolvePlaylistUri(Uri base, String value) {
