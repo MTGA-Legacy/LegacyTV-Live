@@ -107,7 +107,7 @@ jobs:
             metadata_file="$(mktemp)"
             certs_file="$(mktemp)"
             "$aapt" dump badging "$apk" > "$metadata_file"
-            "$apksigner" verify --print-certs "$apk" > "$certs_file"
+            "$apksigner" verify --print-certs "$apk" > "$certs_file" 2>&1
             metadata="$(sed -n '1p' "$metadata_file")"
             certificate="$(sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' "$certs_file")"
             rm -f "$metadata_file" "$certs_file"
