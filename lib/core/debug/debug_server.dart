@@ -68,23 +68,31 @@ class DebugServer {
         return _json({'ok': true});
       });
     final handler = const shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(router.call);
-    try {
-      _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
-      if (_closing) {
-        await _server?.close(force: true);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      try {
+        _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
+        if (_closing) {
+          await _server?.close(force: true);
+          _server = null;
+          return;
+        }
+        _logger.info('调试接口已启动 $url');
+        return;
+      } on SocketException catch (error, stack) {
+        _server = null;
+        if (attempt == 3) {
+          // 调试端口不能阻塞主界面启动；重试耗尽后只记录诊断。
+          _logger.warning('调试接口启动失败（端口 $port）：${error.message}');
+          _logger.debug(stack);
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      } catch (error, stack) {
+        _logger.warning('调试接口启动失败：${error.runtimeType}');
+        _logger.debug(stack);
         _server = null;
         return;
       }
-      _logger.info('调试接口已启动 $url');
-    } on SocketException catch (error, stack) {
-      // 调试端口不能阻塞主界面启动；端口被旧实例占用时只记录诊断。
-      _logger.warning('调试接口启动失败（端口 $port）：${error.message}');
-      _logger.debug(stack);
-      _server = null;
-    } catch (error, stack) {
-      _logger.warning('调试接口启动失败：${error.runtimeType}');
-      _logger.debug(stack);
-      _server = null;
     }
   }
 

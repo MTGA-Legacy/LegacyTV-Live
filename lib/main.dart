@@ -31,9 +31,11 @@ Future<void> main() async {
   await hlsProxy.start();
   final player = TvPlayerController(hlsProxy: hlsProxy, refreshStream: store.retryCurrentStream);
   player.autoRetry = TvPreferences.autoRetry;
-  await player.initialize();
   final debug = DebugServer(store: store, player: player);
+  // 先启动局域网接口，再初始化原生播放器；即使 IJK 初始化较慢或失败，
+  // 也能通过 10381 读取启动阶段的错误和网络状态。
   unawaited(debug.start());
+  await player.initialize();
 
   runApp(LegacyTvApp(store: store, player: player, hlsProxy: hlsProxy, debug: debug));
 }

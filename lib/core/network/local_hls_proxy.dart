@@ -222,6 +222,9 @@ class LocalHlsProxy {
   Uri? _firstVariant(String text, Uri base, TvQuality quality) {
     final lines = text.split(RegExp(r'\r?\n'));
     Uri? fallback;
+    Uri? selected;
+    var selectedScore = 1 << 30;
+    final targetHeight = quality == TvQuality.high ? 1080 : 720;
     for (var index = 0; index < lines.length; index++) {
       if (!lines[index].trim().startsWith('#EXT-X-STREAM-INF')) continue;
       final attributes = lines[index].trim();
@@ -232,12 +235,19 @@ class LocalHlsProxy {
         fallback ??= uri;
         final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
         final height = int.tryParse(resolution?.group(2) ?? '');
-        final matchesQuality = quality == TvQuality.high ? (height == null || height >= 900) : (height != null && height < 900);
-        if (matchesQuality) return uri;
+        final score = height == null
+            ? 100000
+            : height > targetHeight
+                ? 10000 + height - targetHeight
+                : targetHeight - height;
+        if (score < selectedScore) {
+          selected = uri;
+          selectedScore = score;
+        }
         break;
       }
     }
-    return fallback;
+    return selected ?? fallback;
   }
 
   Uri _resolvePlaylistUri(Uri base, String value) {
