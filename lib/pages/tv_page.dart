@@ -22,9 +22,12 @@ class TvPage extends StatefulWidget {
 class _TvPageState extends State<TvPage> {
   final _focusNode = FocusNode();
   final _panelScrollController = ScrollController();
+  final _programScrollController = ScrollController();
   final _logger = LoggerStore.create('主界面');
   bool _panelVisible = false;
   int _panelIndex = 0;
+  bool _programPanelVisible = false;
+  int _programIndex = 0;
   String? _lastStreamUrl;
   TvChannel? _lastChannel;
   Timer? _hideInfoTimer;
@@ -71,6 +74,7 @@ class _TvPageState extends State<TvPage> {
     player.removeListener(_onPlayerChanged);
     _focusNode.dispose();
     _panelScrollController.dispose();
+    _programScrollController.dispose();
     super.dispose();
   }
 
@@ -92,6 +96,26 @@ class _TvPageState extends State<TvPage> {
     unawaited(store.select(channel));
   }
 
+  void _openProgramPanel() {
+    if (store.programs.isEmpty) return;
+    final current = store.currentProgram;
+    final index = current == null ? 0 : store.programs.indexOf(current);
+    setState(() {
+      _programIndex = index < 0 ? 0 : index;
+      _programPanelVisible = true;
+      _panelVisible = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollProgramToSelection());
+  }
+
+  void _selectProgram() {
+    if (store.programs.isEmpty) return;
+    final index = _programIndex.clamp(0, store.programs.length - 1).toInt();
+    final program = store.programs[index];
+    setState(() => _programPanelVisible = false);
+    unawaited(store.playProgram(program));
+  }
+
   void _scrollPanelToSelection() {
     if (!_panelVisible || !_panelScrollController.hasClients || store.channels.isEmpty) return;
     final itemHeight = 62.0;
@@ -101,11 +125,22 @@ class _TvPageState extends State<TvPage> {
     _panelScrollController.animateTo(target.clamp(0.0, max), duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
   }
 
+  void _scrollProgramToSelection() {
+    if (!_programPanelVisible || !_programScrollController.hasClients || store.programs.isEmpty) return;
+    const itemHeight = 64.0;
+    final viewport = _programScrollController.position.viewportDimension;
+    final target = (_programIndex * itemHeight) - (viewport - itemHeight) / 2;
+    _programScrollController.animateTo(target.clamp(0.0, _programScrollController.position.maxScrollExtent), duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowUp) {
-      if (_panelVisible) {
+      if (_programPanelVisible) {
+        setState(() => _programIndex = (_programIndex - 1 + store.programs.length) % store.programs.length);
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollProgramToSelection());
+      } else if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex - 1 + store.channels.length) % store.channels.length);
         WidgetsBinding.instance.addPostFrameCallback((_) => _scrollPanelToSelection());
       } else {
@@ -114,7 +149,10 @@ class _TvPageState extends State<TvPage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowDown) {
-      if (_panelVisible) {
+      if (_programPanelVisible) {
+        setState(() => _programIndex = (_programIndex + 1) % store.programs.length);
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollProgramToSelection());
+      } else if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex + 1) % store.channels.length);
         WidgetsBinding.instance.addPostFrameCallback((_) => _scrollPanelToSelection());
       } else {
@@ -123,7 +161,9 @@ class _TvPageState extends State<TvPage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.select) {
-      if (_panelVisible) {
+      if (_programPanelVisible) {
+        _selectProgram();
+      } else if (_panelVisible) {
         _selectPanelChannel();
       } else {
         _openPanel();
@@ -131,7 +171,22 @@ class _TvPageState extends State<TvPage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
-      if (_panelVisible) setState(() => _panelVisible = false);
+      if (_programPanelVisible || _panelVisible) setState(() {
+        _programPanelVisible = false;
+        _panelVisible = false;
+      });
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      if (_panelVisible) {
+        _openProgramPanel();
+      } else if (!_programPanelVisible) {
+        _openProgramPanel();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft && _programPanelVisible) {
+      setState(() => _programPanelVisible = false);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.contextMenu || key == LogicalKeyboardKey.settings) {
@@ -175,6 +230,7 @@ class _TvPageState extends State<TvPage> {
             if (store.loading || store.resolving) _buildLoading(),
             if (store.error != null && !store.loading) _buildError(),
             _buildChannelPanel(),
+            _buildProgramPanel(),
           ],
         ),
       ),
@@ -234,7 +290,11 @@ class _TvPageState extends State<TvPage> {
               const SizedBox(width: 20),
               const Icon(Icons.circle, color: Colors.greenAccent, size: 12),
               const SizedBox(width: 8),
-              const Text('直播中', style: TextStyle(color: Colors.greenAccent, fontSize: 18)),
+              Text(store.isCatchup ? '回看中' : '直播中', style: const TextStyle(color: Colors.greenAccent, fontSize: 18)),
+            ],
+            if (currentProgram?.start != null && currentProgram?.end != null) ...[
+              const SizedBox(width: 18),
+              SizedBox(width: 150, child: LinearProgressIndicator(value: _programProgress(currentProgram!), minHeight: 5, backgroundColor: Colors.white24, color: Colors.lightBlueAccent)),
             ],
           ]),
         ),
@@ -271,6 +331,16 @@ class _TvPageState extends State<TvPage> {
         child: Text('${store.error}\n按 OK 打开频道列表重试', textAlign: TextAlign.center, style: const TextStyle(color: Colors.orangeAccent, fontSize: 20, height: 1.5)),
       ),
     );
+  }
+
+  double _programProgress(TvProgram program) {
+    final start = program.start;
+    final end = program.end;
+    if (start == null || end == null || !end.isAfter(start)) return 0;
+    final now = store.isCatchup && store.playbackTime != null && store.playbackStartedAt != null
+        ? store.playbackTime!.add(DateTime.now().difference(store.playbackStartedAt!))
+        : DateTime.now();
+    return ((now.difference(start).inMilliseconds / end.difference(start).inMilliseconds).clamp(0.0, 1.0)).toDouble();
   }
 
   Widget _buildChannelPanel() {
@@ -315,6 +385,60 @@ class _TvPageState extends State<TvPage> {
               ),
             ),
             const Padding(padding: EdgeInsets.fromLTRB(28, 12, 20, 24), child: Text('上下换台 · OK 确认 · 返回关闭', style: TextStyle(color: Colors.white38, fontSize: 16))),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProgramPanel() {
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+      right: _programPanelVisible ? 0 : -500,
+      top: 0,
+      bottom: 0,
+      width: 500,
+      child: Material(
+        color: const Color(0xff111111).withOpacity(.96),
+        child: SafeArea(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(28, 26, 20, 12),
+              child: Row(children: [
+                const Text('节目单', style: TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w600)),
+                const Spacer(),
+                if (store.isCatchup)
+                  TextButton(onPressed: () { setState(() => _programPanelVisible = false); unawaited(store.returnToLive()); }, child: const Text('返回直播')),
+              ]),
+            ),
+            Expanded(
+              child: ListView.builder(
+                controller: _programScrollController,
+                itemExtent: 64,
+                itemCount: store.programs.length,
+                itemBuilder: (context, index) {
+                  final program = store.programs[index];
+                  final selected = index == _programIndex;
+                  final playing = program == store.currentProgram;
+                  final time = program.start == null ? '--:--' : '${program.start!.hour.toString().padLeft(2, '0')}:${program.start!.minute.toString().padLeft(2, '0')}';
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 120),
+                    margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+                    decoration: BoxDecoration(color: selected ? Colors.white : Colors.transparent, borderRadius: BorderRadius.circular(9)),
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                      leading: Text(time, style: TextStyle(color: selected ? Colors.black54 : Colors.white38, fontSize: 17)),
+                      title: Text(program.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: selected ? Colors.black : Colors.white, fontSize: 19, fontWeight: playing ? FontWeight.w600 : FontWeight.normal)),
+                      trailing: playing ? Icon(Icons.play_arrow_rounded, color: selected ? Colors.black : Colors.lightBlueAccent) : null,
+                      onTap: () { setState(() => _programIndex = index); _selectProgram(); },
+                    ),
+                  );
+                },
+              ),
+            ),
+            const Padding(padding: EdgeInsets.fromLTRB(28, 12, 20, 24), child: Text('上下选择 · OK 回看 · 返回关闭', style: TextStyle(color: Colors.white38, fontSize: 16))),
           ]),
         ),
       ),

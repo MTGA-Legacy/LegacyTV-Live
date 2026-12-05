@@ -30,8 +30,22 @@ class TvStream {
   final String url;
   final Map<String, String> headers;
   final DateTime? expiresAt;
+  final List<String> candidates;
+  final DateTime? playbackTime;
+  final bool catchup;
+  final bool encrypted;
+  final String source;
 
-  const TvStream({required this.url, this.headers = const {}, this.expiresAt});
+  const TvStream({
+    required this.url,
+    this.headers = const {},
+    this.expiresAt,
+    this.candidates = const [],
+    this.playbackTime,
+    this.catchup = false,
+    this.encrypted = false,
+    this.source = '',
+  });
 }
 
 class TvProgram {
@@ -52,6 +66,9 @@ abstract interface class TvProvider {
 
   Future<List<TvChannel>> listChannels();
   Future<TvStream?> resolveStream(TvChannel channel);
+  /// 解析直播或某个节目开始时间对应的回看窗口。
+  /// Provider 没有回看能力时默认仍解析直播，保持扩展实现的兼容性。
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime) => resolveStream(channel);
   Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date);
 }
 

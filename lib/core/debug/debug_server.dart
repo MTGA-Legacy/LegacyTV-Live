@@ -83,6 +83,10 @@ class DebugServer {
         'resolving': store.resolving,
         'error': store.error,
         'stream': store.stream?.url,
+        'streamCandidates': store.stream?.candidates,
+        'streamSource': store.stream?.source,
+        'catchup': store.isCatchup,
+        'playbackTime': store.playbackTime?.toIso8601String(),
         'programCount': store.programs.length,
         'currentProgram': store.currentProgram?.title,
       };

@@ -25,6 +25,9 @@ class TvPlayerController extends ChangeNotifier {
   bool _initialized = false;
   bool _disposed = false;
   int _generation = 0;
+  TvStream? _activeStream;
+  int _candidateIndex = 0;
+  bool _fallbackInFlight = false;
   Timer? _watchdog;
   Future<void> _queue = Future<void>.value();
 
@@ -52,27 +55,62 @@ class TvPlayerController extends ChangeNotifier {
     state = TvPlaybackState.loading;
     errorMessage = null;
     rendered = false;
-    currentUrl = stream.url;
+    _activeStream = stream;
+    _candidateIndex = 0;
+    _fallbackInFlight = false;
+    currentUrl = _candidateAt(stream, 0);
     notifyListeners();
     try {
-      if (player.state != FijkState.idle) await player.reset();
-      await _applyOptions();
-      final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
-      await player.setOption(FijkOption.formatCategory, 'referer', referer);
-      await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
-      if (generation != _generation) return;
-      await player.setDataSource(stream.url);
-      if (generation != _generation) return;
-      await player.prepareAsync();
-      if (generation != _generation) return;
-      _watchdog = Timer(const Duration(seconds: 18), () {
-        if (!_disposed && generation == _generation && !rendered) {
-          _setError('起播超时');
-        }
-      });
+      await _prepareCandidate(stream, generation);
     } catch (error, stack) {
-      if (generation == _generation) _setError('播放器启动失败', error, stack);
+      if (generation == _generation) await _tryNextCandidate(generation, '播放器启动失败', error, stack);
     }
+  }
+
+  String _candidateAt(TvStream stream, int index) {
+    if (stream.candidates.isEmpty) return stream.url;
+    return stream.candidates[index.clamp(0, stream.candidates.length - 1).toInt()];
+  }
+
+  Future<void> _prepareCandidate(TvStream stream, int generation) async {
+    if (generation != _generation || _disposed) return;
+    if (player.state != FijkState.idle) await player.reset();
+    await _applyOptions();
+    final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
+    currentUrl = _candidateAt(stream, _candidateIndex);
+    await player.setOption(FijkOption.formatCategory, 'referer', referer);
+    await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
+    if (generation != _generation) return;
+    await player.setDataSource(currentUrl);
+    if (generation != _generation) return;
+    await player.prepareAsync();
+    if (generation != _generation) return;
+    _watchdog?.cancel();
+    _watchdog = Timer(const Duration(seconds: 18), () {
+      if (!_disposed && generation == _generation && !rendered) unawaited(_tryNextCandidate(generation, '起播超时'));
+    });
+  }
+
+  Future<void> _tryNextCandidate(int generation, String message, [Object? error, StackTrace? stack]) async {
+    if (_fallbackInFlight || generation != _generation || _disposed) return;
+    final stream = _activeStream;
+    if (stream == null || _candidateIndex + 1 >= stream.candidates.length) {
+      _setError(message, error, stack);
+      return;
+    }
+    _fallbackInFlight = true;
+    _watchdog?.cancel();
+    _candidateIndex++;
+    rendered = false;
+    _logger.warning('$message，切换第 ${_candidateIndex + 1} 个播放地址');
+    try {
+      await _prepareCandidate(stream, generation);
+    } catch (nextError, nextStack) {
+      _fallbackInFlight = false;
+      await _tryNextCandidate(generation, '备用播放地址启动失败', nextError, nextStack);
+      return;
+    }
+    _fallbackInFlight = false;
   }
 
   Future<void> _applyOptions() async {
@@ -121,7 +159,7 @@ class TvPlayerController extends ChangeNotifier {
         notifyListeners();
       }
     }
-    if (player.state == FijkState.error) _setError('直播流播放失败');
+    if (player.state == FijkState.error) unawaited(_tryNextCandidate(_generation, '直播流播放失败'));
   }
 
   void _setError(String message, [Object? error, StackTrace? stack]) {
@@ -136,6 +174,8 @@ class TvPlayerController extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _generation++;
+    _activeStream = null;
+    _fallbackInFlight = false;
     _watchdog?.cancel();
     player.removeListener(_onPlayerChanged);
     try {

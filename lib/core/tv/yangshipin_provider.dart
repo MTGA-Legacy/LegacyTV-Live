@@ -18,6 +18,7 @@ class YangshipinProvider implements TvProvider {
   static const _authUri = 'https://player-api.yangshipin.cn/v1/player/auth';
   static const _openTokenUri = 'https://h5access.yangshipin.cn/web/open/token';
   static const _liveInfoUri = 'https://player-api.yangshipin.cn/v1/player/get_live_info';
+  static const _bkLiveInfoUri = 'https://bkliveinfo.ysp.cctv.cn/';
   static const _programUri = 'https://capi.yangshipin.cn/api/yspepg/program';
   static const _referer = 'https://www.yangshipin.cn/tv/home';
   static const _appId = '519748109';
@@ -32,6 +33,18 @@ class YangshipinProvider implements TvProvider {
   static const _ticketIv = 'jbbmj3zgTN2ys@p2';
   static const _cookieBase =
       'versionName=99.99.99; versionCode=999999; vplatform=109; platformVersion=ATV-Native; deviceModel=0.1; newLogin=1';
+
+  // bkliveinfo 使用移动端 cKey 协议。该链路返回标准 HLS；与旧 player/auth
+  // 链路相比不依赖网页 SDK token，更适合 API19 设备直接请求。
+  static const _bkPlatform = '4330403';
+  static const _bkAppVersion = 'V8.22.1035.3031';
+  static const _bkAppVersionCode = '300090';
+  static const _bkSdtFrom = 'v3021';
+  static const _bkPackage = 'com.cctv.yangshipin.app.iphone';
+  static final Uint8List _bkTeaKey = Uint8List.fromList(convert.hex.decode('59b2f7cf725ef43c34fdd7c123411ed3'));
+  static final Uint8List _bkGuardTeaKey = Uint8List.fromList(convert.hex.decode('110DBEC10C23E7D2E56A1CAD6914EF1B'));
+  static final Uint8List _bkXor = Uint8List.fromList([0x84, 0x2e, 0xed, 0x08, 0xf0, 0x66, 0xe6, 0xea, 0x48, 0xb4, 0xca, 0xa9, 0x91, 0xed, 0x6f, 0xf3]);
+  static final Uint8List _bkGuardXor = Uint8List.fromList([0xb3, 0xc9, 0x53, 0xa0, 0x69, 0x13, 0xad, 0x4d]);
 
   final http.Client _client;
   final _logger = LoggerStore.create('央视频');
@@ -52,8 +65,119 @@ class YangshipinProvider implements TvProvider {
   Future<List<TvChannel>> listChannels() async => _channels;
 
   @override
-  Future<TvStream?> resolveStream(TvChannel channel) async {
-    for (var attempt = 1; attempt <= 2; attempt++) {
+  Future<TvStream?> resolveStream(TvChannel channel) => resolveStreamAt(channel, null);
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime) async {
+    final playbackSeconds = playbackTime == null
+        ? DateTime.now().millisecondsSinceEpoch ~/ 1000 - 35
+        : playbackTime.millisecondsSinceEpoch ~/ 1000;
+    final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null);
+    if (bk != null) return bk;
+    // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
+    if (playbackTime == null) return _resolveLegacyStream(channel);
+    return null;
+  }
+
+  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup}) async {
+    try {
+      final key = _createBkCKey(channel.cnlid, DateTime.now().millisecondsSinceEpoch ~/ 1000);
+      final values = <String, String>{
+        'atime': '120',
+        'livepid': channel.livePidOrCnlid,
+        'cnlid': channel.cnlid,
+        'appVer': _bkAppVersion,
+        'app_version': _bkAppVersionCode,
+        'caplv': '1',
+        'cmd': '2',
+        'defn': 'fhd',
+        'device': 'iPhone',
+        'encryptVer': '4.2',
+        'getpreviewinfo': '0',
+        'hevclv': '0',
+        'lang': 'zh-Hans_CN',
+        'livequeue': '0',
+        'logintype': '1',
+        'nettype': '1',
+        'newnettype': '1',
+        'newplatform': _bkPlatform,
+        'platform': _bkPlatform,
+        'sdtfrom': _bkSdtFrom,
+        'spacode': '23',
+        'spaudio': '1',
+        'spdemuxer': '6',
+        'spdrm': '2',
+        'spdynamicrange': '1',
+        'spflv': '1',
+        'spflvaudio': '1',
+        'sphdrfps': '60',
+        'sphttps': '1',
+        'spvcode': base64.encode(utf8.encode('H(30:1080,60:1080|30:1080,60:1080)')),
+        'spvideo': '4',
+        'stream': '1',
+        'system': '1',
+        'sysver': 'ios18.2.1',
+        'uhd_flag': '0',
+        'cKey': key.cKey,
+        'guid': key.guid,
+        'fntick': '${key.timestamp}',
+        'flowid': key.flowId,
+        'playbacktime': '$playbackSeconds',
+      };
+      final uri = Uri.parse(_bkLiveInfoUri).replace(queryParameters: values);
+      final response = await _client.get(uri, headers: const {
+        'User-Agent': 'qqlive',
+        'Accept': 'application/json',
+        'Referer': 'https://live.cctv.cn/',
+      }).timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        _logger.warning('${channel.name} bkliveinfo HTTP ${response.statusCode}');
+        return null;
+      }
+      final payload = jsonDecode(utf8.decode(response.bodyBytes));
+      if (payload is! Map || '${payload['iretcode'] ?? ''}' != '0') {
+        _logger.warning('${channel.name} bkliveinfo 拒绝解析（iretcode=${payload is Map ? payload['iretcode'] : 'invalid'}）');
+        return null;
+      }
+      final encryption = int.tryParse('${payload['encrypt'] ?? 0}') ?? 0;
+      if (encryption != 0) {
+        _logger.warning('${channel.name} 返回加密直播流（encrypt=$encryption），IJK 软件解码不支持');
+        return null;
+      }
+      final urls = <String>[];
+      final primary = '${payload['playurl'] ?? ''}'.trim();
+      if (primary.isNotEmpty) urls.add(primary);
+      final backups = payload['backurl_list'];
+      if (backups is List) {
+        for (final item in backups) {
+          final url = item is String ? item : item is Map ? '${item['url'] ?? item['playurl'] ?? ''}' : '';
+          if (url.trim().isNotEmpty) urls.add(url.trim());
+        }
+      }
+      final unique = urls.where(_isAllowedPlaybackUrl).toSet().toList();
+      unique.sort((a, b) => _bkUrlScore(a).compareTo(_bkUrlScore(b)));
+      if (unique.isEmpty) {
+        _logger.warning('${channel.name} bkliveinfo 没有返回可用播放地址');
+        return null;
+      }
+      _logger.info('${channel.name} bkliveinfo 已获取 ${unique.length} 个地址${catchup ? '（回看）' : '（时移直播）'}');
+      return TvStream(
+        url: unique.first,
+        candidates: unique,
+        headers: const {'User-Agent': 'qqlive', 'Referer': 'https://live.cctv.cn/'},
+        expiresAt: DateTime.now().add(Duration(seconds: catchup ? 45 : 12)),
+        playbackTime: DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000),
+        catchup: catchup,
+        source: 'bkliveinfo',
+      );
+    } catch (error, stack) {
+      _logger.error('${channel.name} bkliveinfo 请求异常', error, stack);
+      return null;
+    }
+  }
+
+  Future<TvStream?> _resolveLegacyStream(TvChannel channel) async {
+    for (var attempt = 1; attempt <= 1; attempt++) {
       final guid = _guid;
       try {
         final auth = await _authenticate(channel, guid);
@@ -91,7 +215,12 @@ class YangshipinProvider implements TvProvider {
         final json = jsonDecode(utf8.decode(response.bodyBytes));
         final data = json is Map ? json['data'] : null;
         final code = data is Map ? '${data['iretcode'] ?? data['code'] ?? ''}' : '';
+        final encryption = data is Map ? int.tryParse('${data['encrypt'] ?? 0}') ?? 0 : 0;
         final url = data is Map ? '${data['playurl'] ?? ''}'.trim() : '';
+        if (encryption != 0) {
+          _logger.warning('${channel.name} 旧接口返回加密直播流（encrypt=$encryption），已停止尝试');
+          return null;
+        }
         if (url.isNotEmpty && code == '0') {
           _logger.info('${channel.name} 已获取直播地址');
           return TvStream(url: url, headers: const {'Referer': _referer});
@@ -102,6 +231,138 @@ class YangshipinProvider implements TvProvider {
       }
     }
     return null;
+  }
+
+  static int _u32(int value) => value & 0xffffffff;
+
+  static Uint8List _be32(int value) {
+    final v = _u32(value);
+    return Uint8List.fromList([v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]);
+  }
+
+  static int _readU32(Uint8List bytes, int offset) =>
+      (bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
+
+  static Uint8List _teaBlock(Uint8List block, Uint8List key) {
+    var y = _readU32(block, 0);
+    var z = _readU32(block, 4);
+    var sum = 0;
+    final k = <int>[_readU32(key, 0), _readU32(key, 4), _readU32(key, 8), _readU32(key, 12)];
+    for (var round = 0; round < 16; round++) {
+      sum = _u32(sum + 0x9e3779b9);
+      y = _u32(y + _u32(_u32(_u32(z << 4) + k[0]) ^ _u32(z + sum) ^ _u32((z >> 5) + k[1])));
+      z = _u32(z + _u32(_u32(_u32(y << 4) + k[2]) ^ _u32(y + sum) ^ _u32((y >> 5) + k[3])));
+    }
+    return Uint8List.fromList([..._be32(y), ..._be32(z)]);
+  }
+
+  static Uint8List _teaPacket(Uint8List data, Uint8List key) {
+    final random = math.Random.secure();
+    final pad = (8 - ((data.length + 10) % 8)) % 8;
+    final plain = <int>[(random.nextInt(256) & 0xf8) | pad];
+    plain.addAll(List<int>.generate(pad, (_) => random.nextInt(256)));
+    plain.addAll(List<int>.generate(2, (_) => random.nextInt(256)));
+    plain.addAll(data);
+    plain.addAll(List<int>.filled(7, 0));
+    var previousPlain = Uint8List(8);
+    var previousCipher = Uint8List(8);
+    final output = <int>[];
+    for (var offset = 0; offset < plain.length; offset += 8) {
+      final mixed = Uint8List.fromList(List<int>.generate(8, (i) => plain[offset + i] ^ previousCipher[i]));
+      final encrypted = _teaBlock(mixed, key);
+      final cipher = Uint8List.fromList(List<int>.generate(8, (i) => encrypted[i] ^ previousPlain[i]));
+      output.addAll(cipher);
+      previousPlain = mixed;
+      previousCipher = cipher;
+    }
+    return Uint8List.fromList(output);
+  }
+
+  static int _checksum(Uint8List bytes) {
+    var value = 0;
+    for (final byte in bytes) value = (0x83 * value + byte) & 0x7fffffff;
+    return value;
+  }
+
+  static Uint8List _lp(Object value) {
+    final bytes = value is Uint8List ? value : Uint8List.fromList(utf8.encode('$value'));
+    return Uint8List.fromList([(bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes]);
+  }
+
+  static String _tail(Object value) {
+    final text = '$value';
+    return text.length >= 5 ? text.substring(text.length - 5) : '';
+  }
+
+  static Uint8List _randomBytes(int count) {
+    final random = math.Random.secure();
+    return Uint8List.fromList(List<int>.generate(count, (_) => random.nextInt(256)));
+  }
+
+  _BkKey _createBkCKey(String channelId, int timestamp) {
+    final guidBytes = _randomBytes(16);
+    final guid = convert.hex.encode(guidBytes);
+    final guardBody = Uint8List.fromList([
+      ..._be32(timestamp),
+      ..._lp(_tail(guid)),
+      ..._lp(_tail('null')),
+      ..._lp(_tail('null')),
+      ..._lp('-1'),
+    ]);
+    final guardPlain = _lp(guardBody);
+    final guardEncrypted = Uint8List.fromList([
+      ..._teaPacket(guardPlain, _bkGuardTeaKey),
+      ..._be32(_checksum(guardPlain)),
+    ]);
+    for (var i = 0; i < guardEncrypted.length; i++) guardEncrypted[i] ^= _bkGuardXor[i & 7];
+    final guard = convert.hex.encode(guardEncrypted).toUpperCase();
+    final uid = convert.hex.encode(_randomBytes(4)).toUpperCase();
+    final body = Uint8List.fromList([
+      ...convert.hex.decode('0000004200000004000004d2'),
+      ..._be32(int.parse(_bkPlatform)),
+      ..._be32(0),
+      ..._be32(timestamp),
+      ..._lp('dcgh'),
+      ..._lp('_zj1A5Gh6QYcxWjIUGos2w=='),
+      ..._lp(_bkAppVersion),
+      ..._lp(channelId),
+      ..._lp(guid),
+      ..._be32(1),
+      ..._be32(1),
+      ..._lp(uid),
+      ..._lp('nil'),
+      ..._lp('57eab0c4-2c58-44c6-8ae9-dd2757525dc5'),
+      ..._lp('nil'),
+      ..._lp('v0.1.000'),
+      ..._lp(_bkPackage),
+      ..._lp(_bkPlatform),
+      ..._lp('ex_json_bus'),
+      ..._lp('ex_json_vs'),
+      ..._lp(guard),
+    ]);
+    final packet = Uint8List.fromList([..._lp(body), ...const <int>[]]);
+    packet.setRange(18, 22, _be32(_checksum(packet)));
+    final encrypted = Uint8List.fromList([..._teaPacket(packet, _bkTeaKey), ..._be32(_checksum(packet))]);
+    for (var i = 0; i < encrypted.length; i++) encrypted[i] ^= _bkXor[i & 15];
+    final encoded = base64.encode(encrypted).replaceAll('+', '_').replaceAll('/', '-').replaceAll('=', '');
+    final flow = '${convert.hex.encode(_randomBytes(16)).toUpperCase()}_$_bkPlatform';
+    return _BkKey('--01$encoded', guid, timestamp, flow);
+  }
+
+  static bool _isAllowedPlaybackUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) return false;
+    final host = uri.host.toLowerCase();
+    return host == 'cctv.cn' || host.endsWith('.cctv.cn') || host == 'cctv.com' || host.endsWith('.cctv.com');
+  }
+
+  static int _bkUrlScore(String url) {
+    final host = Uri.parse(url).host.toLowerCase();
+    if (host.startsWith('bktlivecloud-')) return 0;
+    if (host.startsWith('bkhlslive')) return 1;
+    if (host.startsWith('tlivecloud-')) return 2;
+    if (host.startsWith('hlslive')) return 3;
+    return 4;
   }
 
   Future<_AuthResult?> _authenticate(TvChannel channel, String guid) async {
@@ -349,6 +610,15 @@ class _AuthResult {
   final String token;
   final String timestamp;
   const _AuthResult(this.token, this.timestamp);
+}
+
+class _BkKey {
+  final String cKey;
+  final String guid;
+  final int timestamp;
+  final String flowId;
+
+  const _BkKey(this.cKey, this.guid, this.timestamp, this.flowId);
 }
 
 class _ProtoTag {
