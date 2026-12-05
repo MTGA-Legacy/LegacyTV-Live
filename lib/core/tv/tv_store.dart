@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../log/logger.dart';
 import '../settings/preferences.dart';
 import 'models.dart';
+import '../debug/diagnostics.dart';
 
 class TvStore extends ChangeNotifier {
   final TvProvider provider;
@@ -27,6 +28,7 @@ class TvStore extends ChangeNotifier {
   DateTime? _nextRefreshAt;
   String? _lastResolveResult;
   String? _lastResolveError;
+  int? _lastResolveDurationMs;
 
   TvStore({required this.provider});
 
@@ -51,6 +53,7 @@ class TvStore extends ChangeNotifier {
   DateTime? get nextRefreshAt => _nextRefreshAt;
   String? get lastResolveResult => _lastResolveResult;
   String? get lastResolveError => _lastResolveError;
+  int? get lastResolveDurationMs => _lastResolveDurationMs;
 
   Future<void> load() async {
     loading = true;
@@ -113,6 +116,8 @@ class TvStore extends ChangeNotifier {
     final generation = ++_resolveGeneration;
     _lastResolveAt = DateTime.now();
     _lastResolveError = null;
+    _lastResolveDurationMs = null;
+    final resolveStartedAt = DateTime.now();
     resolving = true;
     error = null;
     notifyListeners();
@@ -123,14 +128,29 @@ class TvStore extends ChangeNotifier {
         stream = nextStream;
         error = null;
         _lastResolveResult = 'ok';
+        _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
+        DiagnosticsStore.record('resolve', {
+          'channel': channel.name,
+          'result': 'ok',
+          'elapsedMs': DateTime.now().difference(resolveStartedAt).inMilliseconds,
+          'candidateCount': nextStream.candidates.length,
+          'catchup': nextStream.catchup,
+        });
       } else if (stream == null || stream!.url.isEmpty) {
         error = '暂时无法获取 ${channel.name} 的直播地址';
         _lastResolveResult = 'empty';
+        _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
+        DiagnosticsStore.record('resolve', {
+          'channel': channel.name,
+          'result': 'empty',
+          'elapsedMs': DateTime.now().difference(resolveStartedAt).inMilliseconds,
+        });
       } else {
         // 直播地址是短时令牌，刷新偶发失败时保留旧地址，避免界面瞬间变成
         // “无法获取地址”，也避免把正在播放的画面主动清掉。
         _logger.warning('${channel.name} 地址刷新失败，保留当前播放地址');
         _lastResolveResult = 'kept_previous';
+        _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
       if (nextStream != null && (playbackTime == null || programs.isEmpty)) {
         programs = await provider.listPrograms(channel, DateTime.now());
@@ -141,6 +161,7 @@ class TvStore extends ChangeNotifier {
     } catch (e, st) {
       _lastResolveResult = 'error';
       _lastResolveError = '$e';
+      _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       if (stream == null || stream!.url.isEmpty) {
         error = '直播地址获取失败';
       } else {

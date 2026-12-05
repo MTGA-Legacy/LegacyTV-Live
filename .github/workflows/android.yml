@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deep_diagnostics:
+        description: '开启底层播放器诊断（仍使用 Release 压缩和混淆）'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -22,7 +28,10 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+      - name: Build compressed Release APKs
+        env:
+          DEEP_DIAGNOSTICS: ${{ inputs.deep_diagnostics || 'false' }}
+        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --dart-define=LEGACYTV_DEEP_DIAGNOSTICS=${DEEP_DIAGNOSTICS}
       - name: Rename and verify ABI APKs
         shell: bash
         run: |

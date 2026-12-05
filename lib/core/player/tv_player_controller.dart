@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../log/logger.dart';
 import '../tv/models.dart';
+import '../debug/diagnostics.dart';
 
 enum TvPlaybackState { idle, loading, playing, completed, error }
 
@@ -37,6 +38,8 @@ class TvPlayerController extends ChangeNotifier {
   String? _lastNativeEvent;
   Timer? _watchdog;
   StreamSubscription<Duration>? _positionSubscription;
+  StreamSubscription<bool>? _bufferStateSubscription;
+  StreamSubscription<int>? _bufferPercentSubscription;
   Future<void> _queue = Future<void>.value();
 
   String get decoderMode => 'software';
@@ -56,7 +59,7 @@ class TvPlayerController extends ChangeNotifier {
     if (changedAt == null) return null;
     return DateTime.now().difference(changedAt).inMilliseconds;
   }
-  bool get videoStalled => state == TvPlaybackState.playing && audioRendered && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
+  bool get videoStalled => state == TvPlaybackState.playing && audioRendered && videoRendered && (_activeStream?.catchup == true || currentPosition > Duration.zero) && positionAgeMs != null && positionAgeMs! >= 3000;
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
     if (videoStalled && buffering) return 'network_buffering';
@@ -71,6 +74,12 @@ class TvPlayerController extends ChangeNotifier {
     _disposed = false;
     player.addListener(_onPlayerChanged);
     _positionSubscription = player.onCurrentPosUpdate.listen(_onPositionUpdate);
+    _bufferStateSubscription = player.onBufferStateUpdate.listen((buffering) {
+      DiagnosticsStore.record('buffer_state', {'buffering': buffering});
+    });
+    _bufferPercentSubscription = player.onBufferPercentUpdate.listen((percent) {
+      DiagnosticsStore.record('buffer_percent', {'percent': percent});
+    });
     await _applyOptions();
   }
 
@@ -185,6 +194,15 @@ class TvPlayerController extends ChangeNotifier {
     if (_disposed || _backgroundPaused) return;
     final value = player.value;
     _lastNativeEvent = player.state.name;
+    DiagnosticsStore.record('player_state', {
+      'state': player.state.name,
+      'audioRendered': value.audioRenderStart,
+      'videoRendered': value.videoRenderStart,
+      'completed': value.completed,
+      'positionMs': player.currentPos.inMilliseconds,
+      'bufferPercent': player.bufferPercent,
+      'buffering': player.isBuffering,
+    });
     final position = player.currentPos;
     if (position != _lastPosition) {
       _lastPosition = position;
@@ -290,6 +308,10 @@ class TvPlayerController extends ChangeNotifier {
     _watchdog?.cancel();
     await _positionSubscription?.cancel();
     _positionSubscription = null;
+    await _bufferStateSubscription?.cancel();
+    _bufferStateSubscription = null;
+    await _bufferPercentSubscription?.cancel();
+    _bufferPercentSubscription = null;
     player.removeListener(_onPlayerChanged);
     try {
       if (player.state != FijkState.idle) await player.stop();

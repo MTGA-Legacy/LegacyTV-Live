@@ -9,6 +9,7 @@ import 'package:shelf_router/shelf_router.dart';
 import '../log/logger.dart';
 import '../player/tv_player_controller.dart';
 import '../tv/tv_store.dart';
+import 'diagnostics.dart';
 
 class DebugServer {
   static const port = 10381;
@@ -27,12 +28,23 @@ class DebugServer {
       ..get('/', _index)
       ..get('/api/debug', (_) => _json({
             'apiVersion': 1,
-            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/tv'],
+            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/deep', '/api/debug/tv'],
           }))
       ..get('/api/status', (_) => _json(_status()))
       ..get('/api/debug/player', (_) => _json(_playerStatus()))
       ..get('/api/debug/player/metrics', (_) => _json(_playerMetrics()))
       ..get('/api/debug/diagnosis', (_) => _json(_diagnosis()))
+      ..get('/api/debug/deep', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 80;
+        return _json({
+          'enabled': deepDiagnosticsEnabled,
+          'events': DiagnosticsStore.events(limit: limit),
+        });
+      })
+      ..post('/api/debug/deep/clear', (_) {
+        DiagnosticsStore.clear();
+        return _json({'ok': true, 'enabled': deepDiagnosticsEnabled});
+      })
       ..get('/api/debug/tv', (_) => _json(_tvStatus()))
       ..get('/api/logs', (request) {
         final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
@@ -66,35 +78,47 @@ class DebugServer {
         'playerState': player.state.name,
         'backgroundPaused': player.backgroundPaused || store.backgroundPaused,
         'decoder': player.decoderMode,
+        'deepDiagnostics': deepDiagnosticsEnabled,
         'server': url,
       };
 
-  Map<String, dynamic> _playerStatus() => {
+  Map<String, dynamic> _playerStatus() {
+    final base = <String, dynamic>{
         ..._status(),
         'nativeState': player.player.state.toString().split('.').last,
         'currentUrlHost': Uri.tryParse(player.currentUrl)?.host,
-        'videoRenderStart': player.videoRendered,
-        'audioRenderStart': player.audioRendered,
-        'completed': player.completed,
-        'buffering': player.buffering,
-        'bufferPercent': player.bufferPercent,
-        'currentPositionMs': player.currentPosition.inMilliseconds,
-        'bufferPositionMs': player.bufferPosition.inMilliseconds,
-        'positionAgeMs': player.positionAgeMs,
-        'videoStalled': player.videoStalled,
-        'diagnosis': player.diagnosis,
         'resolution': {'width': player.resolution.width, 'height': player.resolution.height},
         'aspectRatio': player.aspectRatio,
-        'dataSource': player.player.dataSource,
       };
+    if (!deepDiagnosticsEnabled) return {...base, 'deepDiagnostics': false};
+    return {
+      ...base,
+      'deepDiagnostics': true,
+      'videoRenderStart': player.videoRendered,
+      'audioRenderStart': player.audioRendered,
+      'completed': player.completed,
+      'buffering': player.buffering,
+      'bufferPercent': player.bufferPercent,
+      'currentPositionMs': player.currentPosition.inMilliseconds,
+      'bufferPositionMs': player.bufferPosition.inMilliseconds,
+      'positionAgeMs': player.positionAgeMs,
+      'videoStalled': player.videoStalled,
+      'diagnosis': player.diagnosis,
+    };
+  }
 
   Map<String, dynamic> _playerMetrics() => {
         ..._playerStatus(),
-        'lastNativeEvent': player.lastNativeEvent,
-        'errorMessage': player.errorMessage,
+        if (deepDiagnosticsEnabled) ...{
+          'lastNativeEvent': player.lastNativeEvent,
+          'errorMessage': player.errorMessage,
+        },
       };
 
   Map<String, dynamic> _diagnosis() {
+    if (!deepDiagnosticsEnabled) {
+      return {'enabled': false, 'diagnosis': 'disabled', 'recommendation': '当前构建已关闭底层诊断'};
+    }
     final diagnosis = player.diagnosis;
     final recommendation = switch (diagnosis) {
       'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
@@ -115,6 +139,7 @@ class DebugServer {
         'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
         'lastResolveResult': store.lastResolveResult,
         'lastResolveError': store.lastResolveError,
+        'lastResolveDurationMs': store.lastResolveDurationMs,
       },
     };
   }
@@ -125,8 +150,13 @@ class DebugServer {
         'groups': store.groups,
         'resolving': store.resolving,
         'error': store.error,
-        'stream': store.stream?.url,
-        'streamCandidates': store.stream?.candidates,
+        if (deepDiagnosticsEnabled) ...{
+          'stream': store.stream?.url,
+          'streamCandidates': store.stream?.candidates,
+        } else ...{
+          'streamHost': store.stream == null ? null : Uri.tryParse(store.stream!.url)?.host,
+          'streamCandidateCount': store.stream?.candidates.length ?? 0,
+        },
         'streamSource': store.stream?.source,
         'catchup': store.isCatchup,
         'playbackTime': store.playbackTime?.toIso8601String(),
@@ -135,7 +165,8 @@ class DebugServer {
         'lastResolveAt': store.lastResolveAt?.toIso8601String(),
         'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
         'lastResolveResult': store.lastResolveResult,
-        'lastResolveError': store.lastResolveError,
+        'lastResolveError': deepDiagnosticsEnabled ? store.lastResolveError : null,
+        'lastResolveDurationMs': store.lastResolveDurationMs,
       };
 
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
