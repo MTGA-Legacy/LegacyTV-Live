@@ -242,12 +242,16 @@ class TvStore extends ChangeNotifier {
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
       if ((nextStream != null || stream != null) && _programsNeedRefresh) {
-        programs = await _loadPrograms(channel);
+        final loadedPrograms = await _loadPrograms(channel);
+        if (generation == _resolveGeneration && current == channel) {
+          programs = loadedPrograms;
+        }
       }
       if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
         _scheduleRefresh(channel, playbackTime);
       }
     } catch (e, st) {
+      if (generation != _resolveGeneration || current != channel) return;
       _lastResolveResult = 'error';
       _lastResolveError = '$e';
       _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
