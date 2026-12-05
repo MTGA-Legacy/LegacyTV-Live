@@ -31,7 +31,9 @@ jobs:
       - name: Unit tests
         run: flutter test
       - name: Configure stable release signing
-        if: github.event_name != 'pull_request'
+        # 同仓库 PR 也使用稳定签名，保证电视上可以覆盖安装连续测试。
+        # 外部 fork 不读取发布密钥，仍允许生成仅用于 CI 校验的临时签名包。
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           LEGACYTV_KEYSTORE_BASE64: ${{ secrets.LEGACYTV_KEYSTORE_BASE64 }}
           LEGACYTV_KEYSTORE_PASSWORD: ${{ secrets.LEGACYTV_KEYSTORE_PASSWORD }}
@@ -138,7 +140,7 @@ jobs:
             echo "Verified $(basename "$apk"): $expected_package $LEGACYTV_BUILD_NAME ($LEGACYTV_BUILD_NUMBER), signer SHA-256 $certificate"
           done
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
           name: legacytv-live-apks-${{ matrix.deep_diagnostics }}
           path: |
