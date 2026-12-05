@@ -109,20 +109,20 @@ jobs:
             "$aapt" dump badging "$apk" > "$metadata_file"
             "$apksigner" verify --print-certs "$apk" > "$certs_file" 2>&1
             metadata="$(sed -n '1p' "$metadata_file")"
-            certificate="$(sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' "$certs_file")"
-            rm -f "$metadata_file" "$certs_file"
+            certificate="$(grep -Eo '([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}' "$certs_file" | sed -n '1p' || true)"
             echo "$metadata"
             [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
             [[ "$metadata" == *"versionCode='$base_version_code'"* ||
                "$metadata" == *"versionCode='$abi_version_code_32'"* ||
                "$metadata" == *"versionCode='$abi_version_code_64'"* ]] || { echo 'versionCode mismatch' >&2; exit 1; }
             [[ "$metadata" == *"versionName='$LEGACYTV_BUILD_NAME'"* ]] || { echo 'versionName mismatch' >&2; exit 1; }
-            test -n "$certificate" || { echo 'missing signing certificate' >&2; exit 1; }
+            test -n "$certificate" || { echo 'missing signing certificate' >&2; cat "$certs_file" >&2; exit 1; }
             if [[ -z "$expected_certificate" ]]; then
               expected_certificate="$certificate"
             else
               test "$certificate" = "$expected_certificate"
             fi
+            rm -f "$metadata_file" "$certs_file"
             echo "Verified $(basename "$apk"): $expected_package $LEGACYTV_BUILD_NAME ($LEGACYTV_BUILD_NUMBER), signer SHA-256 $certificate"
           done
       - uses: actions/upload-artifact@v4
