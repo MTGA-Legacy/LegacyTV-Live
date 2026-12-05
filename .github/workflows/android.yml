@@ -109,7 +109,7 @@ jobs:
             "$aapt" dump badging "$apk" > "$metadata_file"
             "$apksigner" verify --print-certs "$apk" > "$certs_file"
             metadata="$(sed -n '1p' "$metadata_file")"
-            certificate="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$certs_file")"
+            certificate="$(sed -n 's/^[[:space:]]*Signer #1 certificate SHA-256 digest: //p' "$certs_file")"
             rm -f "$metadata_file" "$certs_file"
             echo "$metadata"
             [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
