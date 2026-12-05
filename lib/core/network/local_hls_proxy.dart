@@ -80,7 +80,7 @@ class LocalHlsProxy {
         DiagnosticsStore.record('hls_manifest', {
           'statusCode': upstream.statusCode,
           'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
-          'referenceCount': RegExp(r'(?m)^(?!#).+').allMatches(manifest).length,
+          'referenceCount': RegExp(r'^(?!#).+', multiLine: true).allMatches(manifest).length,
         });
         return;
       } catch (error) {
