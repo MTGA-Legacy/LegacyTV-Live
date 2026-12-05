@@ -65,8 +65,9 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.detached) {
       widget.store.pauseBackgroundRefresh();
-      unawaited(widget.player.disposePlayer());
-      unawaited(widget.debug.close());
+      // 系统回收应用时也走完整释放流程，避免本地 HLS 代理和 Provider
+      // 连接池跨越下一次启动继续占用资源。
+      unawaited(_disposeFuture ??= _disposeResources());
       return;
     }
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
