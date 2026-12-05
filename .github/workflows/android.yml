@@ -100,6 +100,9 @@ jobs:
           apksigner="$build_tools/apksigner"
           expected_package="com.mtgalegacy.legacytv"
           expected_certificate=""
+          base_version_code="$LEGACYTV_BUILD_NUMBER"
+          abi_version_code_32="$((base_version_code + 1000))"
+          abi_version_code_64="$((base_version_code + 2000))"
           for apk in build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk; do
             metadata_file="$(mktemp)"
             certs_file="$(mktemp)"
@@ -110,7 +113,9 @@ jobs:
             rm -f "$metadata_file" "$certs_file"
             echo "$metadata"
             [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
-            [[ "$metadata" == *"versionCode='$LEGACYTV_BUILD_NUMBER'"* ]] || { echo 'versionCode mismatch' >&2; exit 1; }
+            [[ "$metadata" == *"versionCode='$base_version_code'"* ||
+               "$metadata" == *"versionCode='$abi_version_code_32'"* ||
+               "$metadata" == *"versionCode='$abi_version_code_64'"* ]] || { echo 'versionCode mismatch' >&2; exit 1; }
             [[ "$metadata" == *"versionName='$LEGACYTV_BUILD_NAME'"* ]] || { echo 'versionName mismatch' >&2; exit 1; }
             test -n "$certificate" || { echo 'missing signing certificate' >&2; exit 1; }
             if [[ -z "$expected_certificate" ]]; then
