@@ -9,12 +9,15 @@
 - 使用 `fijkplayer_ijkfix` 的 IJK/FFmpeg 软件解码，固定支持 `armeabi-v7a` 与 `arm64-v8a`。
 - 遥控器方向键换台，OK 键打开频道列表。
 - 提供局域网调试接口：`http://电视IP:10381/`。
+- 设置页支持遥控器方向键、OK 和返回键，可切换清晰度、自动重试、Provider，并清理节目单缓存。
+- Provider 通过注册表扩展，当前内置央视频；不依赖 M3U 播放列表。
+- 深度诊断默认关闭；压缩 Release 测试包可通过 `--dart-define=LEGACYTV_DEEP_DIAGNOSTICS=true` 开启。
 
 ## 构建
 
 ```bash
 flutter pub get
-flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --dart-define=LEGACYTV_DEEP_DIAGNOSTICS=false
 ```
 
 构建产物分别适配 32 位和 64 位 Android 电视。真实央视频接口和首帧播放仍需在目标电视网络环境中验收。

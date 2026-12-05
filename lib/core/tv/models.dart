@@ -24,6 +24,37 @@ class TvChannel {
   });
 
   String get livePidOrCnlid => livePid.isEmpty ? cnlid : livePid;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'alias': alias,
+        'group': group,
+        'logoUrl': logoUrl,
+        'cnlid': cnlid,
+        'livePid': livePid,
+        'channelNumber': channelNumber,
+      };
+
+  factory TvChannel.fromJson(Map<String, dynamic> json) => TvChannel(
+        id: '${json['id'] ?? ''}',
+        name: '${json['name'] ?? ''}',
+        alias: '${json['alias'] ?? ''}',
+        group: '${json['group'] ?? '央视'}',
+        logoUrl: '${json['logoUrl'] ?? ''}',
+        cnlid: '${json['cnlid'] ?? ''}',
+        livePid: '${json['livePid'] ?? ''}',
+        channelNumber: int.tryParse('${json['channelNumber'] ?? 0}') ?? 0,
+      );
+}
+
+enum TvQuality { high, standard }
+
+extension TvQualityLabel on TvQuality {
+  String get label => this == TvQuality.high ? '高质量（1080p）' : '标准质量（720p）';
+  String get key => this == TvQuality.high ? 'high' : 'standard';
+
+  static TvQuality fromKey(String? value) => value == 'standard' ? TvQuality.standard : TvQuality.high;
 }
 
 class TvStream {
@@ -58,6 +89,27 @@ class TvProgram {
   final List<TvProgram> children;
 
   const TvProgram({required this.title, this.start, this.end, this.group = '', this.children = const []});
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'start': start?.toIso8601String(),
+        'end': end?.toIso8601String(),
+        'group': group,
+        'children': children.map((item) => item.toJson()).toList(growable: false),
+      };
+
+  factory TvProgram.fromJson(Map<String, dynamic> json) => TvProgram(
+        title: '${json['title'] ?? ''}',
+        start: DateTime.tryParse('${json['start'] ?? ''}'),
+        end: DateTime.tryParse('${json['end'] ?? ''}'),
+        group: '${json['group'] ?? ''}',
+        children: (json['children'] is List)
+            ? (json['children'] as List)
+                .whereType<Map>()
+                .map((item) => TvProgram.fromJson(Map<String, dynamic>.from(item)))
+                .toList(growable: false)
+            : const [],
+      );
 }
 
 abstract interface class TvProvider {
@@ -65,10 +117,10 @@ abstract interface class TvProvider {
   String get title;
 
   Future<List<TvChannel>> listChannels();
-  Future<TvStream?> resolveStream(TvChannel channel);
+  Future<TvStream?> resolveStream(TvChannel channel, {TvQuality quality = TvQuality.high});
   /// 解析直播或某个节目开始时间对应的回看窗口。
   /// Provider 没有回看能力时默认仍解析直播，保持扩展实现的兼容性。
-  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime) => resolveStream(channel);
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) => resolveStream(channel, quality: quality);
   Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date);
 }
 
@@ -80,4 +132,5 @@ class TvProviderRegistry {
 
   TvProvider? operator [](String id) => _providers[id];
   List<TvProvider> get all => _providers.values.toList(growable: false);
+  List<String> get ids => _providers.keys.toList(growable: false);
 }

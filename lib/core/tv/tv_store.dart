@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -8,7 +9,8 @@ import 'models.dart';
 import '../debug/diagnostics.dart';
 
 class TvStore extends ChangeNotifier {
-  final TvProvider provider;
+  TvProvider provider;
+  final TvProviderRegistry registry;
   final _logger = LoggerStore.create('频道');
 
   List<TvChannel> channels = const [];
@@ -30,7 +32,10 @@ class TvStore extends ChangeNotifier {
   String? _lastResolveError;
   int? _lastResolveDurationMs;
 
-  TvStore({required this.provider});
+  TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
+
+  TvQuality get quality => TvPreferences.quality;
+  bool get autoRetry => TvPreferences.autoRetry;
 
   List<String> get groups => channels.map((e) => e.group).toSet().toList(growable: false);
   List<TvChannel> channelsIn(String group) => channels.where((e) => e.group == group).toList(growable: false);
@@ -86,6 +91,41 @@ class TvStore extends ChangeNotifier {
     await resolveCurrent();
   }
 
+  Future<void> selectProvider(String id) async {
+    final next = registry[id];
+    if (next == null || next.id == provider.id) return;
+    _refreshTimer?.cancel();
+    provider = next;
+    TvPreferences.providerId = next.id;
+    channels = const [];
+    current = null;
+    stream = null;
+    programs = const [];
+    selectedProgram = null;
+    await load();
+  }
+
+  Future<void> setQuality(TvQuality value) async {
+    if (TvPreferences.quality == value) return;
+    TvPreferences.quality = value;
+    if (current == null) return;
+    final playback = isCatchup ? playbackTime : null;
+    _refreshTimer?.cancel();
+    stream = null;
+    notifyListeners();
+    await resolveCurrent(playbackTime: playback);
+  }
+
+  void setAutoRetry(bool value) {
+    TvPreferences.autoRetry = value;
+    notifyListeners();
+  }
+
+  Future<void> clearProgramCache() async {
+    await TvPreferences.clearCache();
+    notifyListeners();
+  }
+
   Future<void> playProgram(TvProgram program) async {
     final channel = current;
     if (channel == null || program.start == null) return;
@@ -122,7 +162,7 @@ class TvStore extends ChangeNotifier {
     error = null;
     notifyListeners();
     try {
-      final nextStream = await provider.resolveStreamAt(channel, playbackTime);
+      final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: quality);
       if (generation != _resolveGeneration || current != channel) return;
       if (nextStream != null && nextStream.url.isNotEmpty) {
         stream = nextStream;
@@ -153,7 +193,7 @@ class TvStore extends ChangeNotifier {
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
       if (nextStream != null && (playbackTime == null || programs.isEmpty)) {
-        programs = await provider.listPrograms(channel, DateTime.now());
+        programs = await _loadPrograms(channel);
       }
       if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
         _scheduleRefresh(channel, playbackTime);
@@ -175,6 +215,28 @@ class TvStore extends ChangeNotifier {
       resolving = false;
       notifyListeners();
     }
+  }
+
+  Future<List<TvProgram>> _loadPrograms(TvChannel channel) async {
+    final date = DateTime.now();
+    final cached = TvPreferences.cachedPrograms(provider.id, channel.id, date);
+    if (cached != null) {
+      try {
+        final payload = jsonDecode(cached);
+        if (payload is Map) {
+          final savedAt = DateTime.tryParse('${payload['savedAt'] ?? ''}');
+          if (savedAt != null && DateTime.now().difference(savedAt) < const Duration(minutes: 5)) {
+            final items = payload['programs'];
+            if (items is List) return items.whereType<Map>().map((item) => TvProgram.fromJson(Map<String, dynamic>.from(item))).toList(growable: false);
+          }
+        }
+      } catch (_) {
+        // 损坏缓存直接回源请求。
+      }
+    }
+    final programs = await provider.listPrograms(channel, date);
+    await TvPreferences.savePrograms(provider.id, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
+    return programs;
   }
 
   void _scheduleRefresh(TvChannel channel, DateTime? playbackTime) {

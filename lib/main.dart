@@ -10,6 +10,7 @@ import 'core/network/http_client.dart';
 import 'core/player/tv_player_controller.dart';
 import 'core/settings/preferences.dart';
 import 'core/tv/tv_store.dart';
+import 'core/tv/models.dart';
 import 'core/tv/yangshipin_provider.dart';
 import 'pages/tv_page.dart';
 
@@ -21,8 +22,12 @@ Future<void> main() async {
   HttpOverrides.global = LegacyTlsOverrides();
   await TvPreferences.init();
 
-  final store = TvStore(provider: YangshipinProvider());
+  final provider = YangshipinProvider();
+  final registry = TvProviderRegistry([provider]);
+  final selectedProvider = registry[TvPreferences.providerId] ?? provider;
+  final store = TvStore(provider: selectedProvider, registry: registry);
   final player = TvPlayerController();
+  player.autoRetry = TvPreferences.autoRetry;
   await player.initialize();
   final debug = DebugServer(store: store, player: player);
   unawaited(debug.start());

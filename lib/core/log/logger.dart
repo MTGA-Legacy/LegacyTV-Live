@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:talker_flutter/talker_flutter.dart';
 
+import '../debug/diagnostics.dart';
+
 class AppLogger {
   final List<String> prefixes;
   const AppLogger(this.prefixes);
@@ -49,7 +51,7 @@ class LoggerStore {
       'level': level,
       'message': '$message',
       if (error != null) 'exception': '$error',
-      if (stack != null) 'stack': '$stack',
+      if (stack != null && deepDiagnosticsEnabled) 'stack': '$stack',
     });
     if (_history.length > maxEntries) _history.removeRange(0, _history.length - maxEntries);
   }

@@ -65,21 +65,21 @@ class YangshipinProvider implements TvProvider {
   Future<List<TvChannel>> listChannels() async => _channels;
 
   @override
-  Future<TvStream?> resolveStream(TvChannel channel) => resolveStreamAt(channel, null);
+  Future<TvStream?> resolveStream(TvChannel channel, {TvQuality quality = TvQuality.high}) => resolveStreamAt(channel, null, quality: quality);
 
   @override
-  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime) async {
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
     final playbackSeconds = playbackTime == null
         ? DateTime.now().millisecondsSinceEpoch ~/ 1000 - 35
         : playbackTime.millisecondsSinceEpoch ~/ 1000;
-    final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null);
+    final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
     if (bk != null) return bk;
     // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
     if (playbackTime == null) return _resolveLegacyStream(channel);
     return null;
   }
 
-  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup}) async {
+  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup, required TvQuality quality}) async {
     try {
       final key = _createBkCKey(channel.cnlid, DateTime.now().millisecondsSinceEpoch ~/ 1000);
       final values = <String, String>{
@@ -90,7 +90,7 @@ class YangshipinProvider implements TvProvider {
         'app_version': _bkAppVersionCode,
         'caplv': '1',
         'cmd': '2',
-        'defn': 'fhd',
+        'defn': quality == TvQuality.high ? 'fhd' : 'hd',
         'device': 'iPhone',
         'encryptVer': '4.2',
         'getpreviewinfo': '0',
@@ -112,7 +112,7 @@ class YangshipinProvider implements TvProvider {
         'spflvaudio': '1',
         'sphdrfps': '60',
         'sphttps': '1',
-        'spvcode': base64.encode(utf8.encode('H(30:1080,60:1080|30:1080,60:1080)')),
+        'spvcode': base64.encode(utf8.encode(quality == TvQuality.high ? 'H(30:1080,60:1080|30:1080,60:1080)' : 'H(30:720,60:720|30:720,60:720)')),
         'spvideo': '4',
         'stream': '1',
         'system': '1',

@@ -83,6 +83,8 @@ class TvPlayerController extends ChangeNotifier {
     await _applyOptions();
   }
 
+  bool autoRetry = true;
+
   void _onPositionUpdate(Duration position) {
     if (position != _lastPosition) {
       _lastPosition = position;
@@ -147,7 +149,7 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _tryNextCandidate(int generation, String message, [Object? error, StackTrace? stack]) async {
     if (_fallbackInFlight || generation != _generation || _disposed) return;
     final stream = _activeStream;
-    if (stream == null || _candidateIndex + 1 >= stream.candidates.length) {
+    if (!autoRetry || stream == null || _candidateIndex + 1 >= stream.candidates.length) {
       _setError(message, error, stack);
       return;
     }
