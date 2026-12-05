@@ -159,6 +159,7 @@ class TvStore extends ChangeNotifier {
 
   Future<void> clearProgramCache() async {
     await TvPreferences.clearCache();
+    _programsLoadedAt = null;
     notifyListeners();
   }
 
