@@ -166,6 +166,11 @@ class _SettingsPageState extends State<SettingsPage> {
                   _statusItem('播放状态', _stateLabel(player.state)),
                   _statusItem('诊断', player.diagnosis),
                   _statusItem('缓冲状态', player.buffering ? '缓冲中 (${player.bufferPercent}%)' : '正常'),
+                  _statusItem(
+                    '解码/输出帧率',
+                    deepDiagnosticsEnabled ? '${player.videoDecodeFps.toStringAsFixed(1)} / ${player.videoOutputFps.toStringAsFixed(1)} fps' : '正式构建关闭',
+                  ),
+                  _statusItem('HLS 清单失败', '${player.hlsProxy?.consecutiveManifestFailures ?? 0} 次连续失败'),
                   _statusItem('当前频道', store.current?.name ?? '未选择'),
                   _statusItem('当前节目', store.currentProgram?.title ?? '未获取'),
                   _statusItem('节目单', '${store.programs.length} 项'),

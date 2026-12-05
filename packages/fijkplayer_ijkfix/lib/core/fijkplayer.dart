@@ -92,6 +92,13 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   /// return the current playing position
   Duration get currentPos => _currentPos;
 
+  /// Current IJK decoder/output rates, used to detect audio-only progress when
+  /// the rendered video has stalled. The bundled IJK AAR exposes these values.
+  Future<Map<String, dynamic>> getVideoMetrics() async {
+    await _nativeSetup.future;
+    return await _channel.invokeMapMethod<String, dynamic>('getVideoMetrics') ?? const {};
+  }
+
   final StreamController<Duration> _currentPosController =
       StreamController.broadcast();
 

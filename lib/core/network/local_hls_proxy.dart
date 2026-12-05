@@ -15,6 +15,25 @@ class LocalHlsProxy {
   final HttpClient _client = HttpClient();
   final _logger = LoggerStore.create('HLS代理');
   HttpServer? _server;
+  int manifestRequests = 0;
+  int manifestSuccesses = 0;
+  int manifestFailures = 0;
+  int consecutiveManifestFailures = 0;
+  int? lastManifestStatusCode;
+  int? lastManifestDurationMs;
+  DateTime? lastManifestAt;
+  DateTime? lastManifestSuccessAt;
+
+  Map<String, dynamic> get diagnostics => {
+        'manifestRequests': manifestRequests,
+        'manifestSuccesses': manifestSuccesses,
+        'manifestFailures': manifestFailures,
+        'consecutiveManifestFailures': consecutiveManifestFailures,
+        'lastManifestStatusCode': lastManifestStatusCode,
+        'lastManifestDurationMs': lastManifestDurationMs,
+        'lastManifestAt': lastManifestAt?.toIso8601String(),
+        'lastManifestSuccessAt': lastManifestSuccessAt?.toIso8601String(),
+      };
 
   LocalHlsProxy({required this.store});
 
@@ -35,6 +54,7 @@ class LocalHlsProxy {
 
     final stream = store.stream;
     if (stream == null || stream.url.isEmpty) {
+      _recordManifest(success: false, statusCode: HttpStatus.serviceUnavailable, startedAt: DateTime.now(), reason: 'no_stream');
       request.response.statusCode = HttpStatus.serviceUnavailable;
       await request.response.close();
       return;
@@ -42,6 +62,9 @@ class LocalHlsProxy {
 
     final candidates = stream.candidates.isEmpty ? <String>[stream.url] : stream.candidates;
     final startedAt = DateTime.now();
+    var lastStatusCode = HttpStatus.badGateway;
+    var manifestValid = false;
+    final encryptionMethods = <String>{};
     for (final candidate in candidates) {
       try {
         final upstreamRequest = await _client.getUrl(Uri.parse(candidate)).timeout(const Duration(seconds: 5));
@@ -49,6 +72,7 @@ class LocalHlsProxy {
         upstreamRequest.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
         upstreamRequest.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
         final upstream = await upstreamRequest.close().timeout(const Duration(seconds: 8));
+        lastStatusCode = upstream.statusCode;
         final body = await upstream.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
           builder.add(chunk);
           return builder;
@@ -57,6 +81,9 @@ class LocalHlsProxy {
 
         final manifest = utf8.decode(body, allowMalformed: true);
         if (!manifest.trimLeft().startsWith('#EXTM3U')) continue;
+        encryptionMethods.addAll(RegExp(r'^#EXT-X-KEY:METHOD=([^,]+)', multiLine: true)
+            .allMatches(manifest)
+            .map((match) => match.group(1)!.trim()));
         final sourceUri = Uri.parse(candidate);
         final rewritten = manifest.split('\n').map((line) {
           final trimmed = line.trimRight();
@@ -77,23 +104,51 @@ class LocalHlsProxy {
           ..headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
         request.response.write(rewritten);
         await request.response.close();
+        manifestValid = true;
+        _recordManifest(success: true, statusCode: upstream.statusCode, startedAt: startedAt, keyMethods: encryptionMethods.toList());
         DiagnosticsStore.record('hls_manifest', {
           'statusCode': upstream.statusCode,
           'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
           'referenceCount': RegExp(r'^(?!#).+', multiLine: true).allMatches(manifest).length,
+          'keyMethods': encryptionMethods.toList(growable: false),
         });
         return;
       } catch (error) {
-        _logger.warning('拉取 HLS 播放列表失败：$error');
+        _logger.warning('拉取 HLS 播放列表失败（${error.runtimeType}）');
       }
     }
 
     request.response.statusCode = HttpStatus.badGateway;
     await request.response.close();
+    if (!manifestValid) _recordManifest(success: false, statusCode: lastStatusCode, startedAt: startedAt, reason: 'upstream_unavailable');
     DiagnosticsStore.record('hls_manifest', {
-      'statusCode': HttpStatus.badGateway,
+      'statusCode': lastStatusCode,
       'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
       'referenceCount': 0,
+      'keyMethods': encryptionMethods.toList(growable: false),
+    });
+  }
+
+  void _recordManifest({required bool success, required int statusCode, required DateTime startedAt, String? reason, List<String> keyMethods = const []}) {
+    manifestRequests++;
+    if (success) {
+      manifestSuccesses++;
+      consecutiveManifestFailures = 0;
+      lastManifestSuccessAt = DateTime.now();
+    } else {
+      manifestFailures++;
+      consecutiveManifestFailures++;
+    }
+    lastManifestAt = DateTime.now();
+    lastManifestStatusCode = statusCode;
+    lastManifestDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
+    DiagnosticsStore.record('hls_manifest_result', {
+      'success': success,
+      'statusCode': statusCode,
+      'elapsedMs': lastManifestDurationMs,
+      'consecutiveFailures': consecutiveManifestFailures,
+      if (reason != null) 'reason': reason,
+      'keyMethods': keyMethods,
     });
   }
 

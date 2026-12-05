@@ -29,7 +29,7 @@ Future<void> main() async {
   final store = TvStore(provider: selectedProvider, registry: registry);
   final hlsProxy = LocalHlsProxy(store: store);
   await hlsProxy.start();
-  final player = TvPlayerController(hlsProxy: hlsProxy);
+  final player = TvPlayerController(hlsProxy: hlsProxy, refreshStream: store.retryCurrentStream);
   player.autoRetry = TvPreferences.autoRetry;
   await player.initialize();
   final debug = DebugServer(store: store, player: player);
@@ -50,6 +50,7 @@ class LegacyTvApp extends StatefulWidget {
 
 class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
   bool _backgrounded = false;
+  Future<void>? _disposeFuture;
 
   @override
   void initState() {
@@ -59,7 +60,12 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    if (state == AppLifecycleState.detached) {
+      widget.store.pauseBackgroundRefresh();
+      unawaited(widget.player.disposePlayer());
+      return;
+    }
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
       if (_backgrounded) return;
       _backgrounded = true;
       widget.store.pauseBackgroundRefresh();
@@ -81,10 +87,15 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(widget.player.disposePlayer());
-    unawaited(widget.hlsProxy.close());
-    widget.store.dispose();
+    widget.store.pauseBackgroundRefresh();
+    unawaited(_disposeFuture ??= _disposeResources());
     super.dispose();
+  }
+
+  Future<void> _disposeResources() async {
+    await widget.player.disposePlayer();
+    await widget.hlsProxy.close();
+    widget.store.dispose();
   }
 
   @override

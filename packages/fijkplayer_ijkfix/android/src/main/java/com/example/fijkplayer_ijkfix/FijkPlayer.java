@@ -568,6 +568,13 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             stopPositionPolling();
             handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
             result.success(null);
+        } else if (call.method.equals("getVideoMetrics")) {
+            Map<String, Object> metrics = new HashMap<>();
+            metrics.put("videoDecodeFps", mIjkMediaPlayer.getVideoDecodeFramesPerSecond());
+            metrics.put("videoOutputFps", mIjkMediaPlayer.getVideoOutputFramesPerSecond());
+            metrics.put("videoCachedDurationMs", mIjkMediaPlayer.getVideoCachedDuration());
+            metrics.put("audioCachedDurationMs", mIjkMediaPlayer.getAudioCachedDuration());
+            result.success(metrics);
         } else if (call.method.equals("getCurrentPosition")) {
             long pos = mIjkMediaPlayer.getCurrentPosition();
             result.success(pos);

@@ -194,6 +194,16 @@ class TvStore extends ChangeNotifier {
     await resolveCurrent();
   }
 
+  Future<void> retryCurrentStream() async {
+    final playback = isCatchup ? playbackTime : null;
+    _refreshTimer?.cancel();
+    stream = null;
+    _streamNeedsRestart = true;
+    error = null;
+    notifyListeners();
+    await resolveCurrent(playbackTime: playback);
+  }
+
   Future<void> resolveCurrent({DateTime? playbackTime}) async {
     final channel = current;
     if (channel == null) return;
@@ -237,6 +247,7 @@ class TvStore extends ChangeNotifier {
         } else {
           error = '暂时无法获取 ${channel.name} 的直播地址';
           _lastResolveResult = 'empty';
+          _lastResolveError = 'provider_returned_empty';
         }
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
         DiagnosticsStore.record('resolve', {
@@ -249,6 +260,7 @@ class TvStore extends ChangeNotifier {
         // “无法获取地址”，也避免把正在播放的画面主动清掉。
         _logger.warning('${channel.name} 地址刷新失败，保留当前播放地址');
         _lastResolveResult = 'kept_previous';
+        _lastResolveError = 'provider_returned_empty_previous_retained';
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       }
       if ((nextStream != null || stream != null) && _programsNeedRefresh) {

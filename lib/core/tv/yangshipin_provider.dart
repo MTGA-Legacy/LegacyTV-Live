@@ -76,7 +76,7 @@ class YangshipinProvider implements TvProvider {
     final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
     if (bk != null) return bk;
     // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
-    if (playbackTime == null) return _resolveLegacyStream(channel);
+    if (playbackTime == null) return _resolveLegacyStream(channel, quality: quality);
     return null;
   }
 
@@ -144,10 +144,6 @@ class YangshipinProvider implements TvProvider {
         return null;
       }
       final encryption = int.tryParse('${payload['encrypt'] ?? 0}') ?? 0;
-      if (encryption != 0) {
-        _logger.warning('${channel.name} 返回加密直播流（encrypt=$encryption），IJK 软件解码不支持');
-        return null;
-      }
       final urls = <String>[];
       final primary = '${payload['playurl'] ?? ''}'.trim();
       if (primary.isNotEmpty) urls.add(primary);
@@ -160,9 +156,18 @@ class YangshipinProvider implements TvProvider {
       }
       final unique = urls.where(_isAllowedPlaybackUrl).toSet().toList();
       unique.sort((a, b) => _bkUrlScore(a).compareTo(_bkUrlScore(b)));
+      DiagnosticsStore.record('stream_response', {
+        'endpoint': 'bkliveinfo',
+        'statusCode': response.statusCode,
+        'iretcode': '${payload['iretcode'] ?? ''}',
+        'encrypt': encryption,
+        'hasPrimaryUrl': primary.isNotEmpty,
+        'backupCount': backups is List ? backups.length : 0,
+        'candidateCount': unique.length,
+      });
       if (unique.isEmpty) {
-        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'empty', 0);
-        _logger.warning('${channel.name} bkliveinfo 没有返回可用播放地址');
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, encryption == 0 ? 'empty' : 'encrypted_without_url', 0);
+        _logger.warning('${channel.name} bkliveinfo 没有可用播放地址（encrypt=$encryption）');
         return null;
       }
       _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'ok', unique.length);
@@ -174,6 +179,7 @@ class YangshipinProvider implements TvProvider {
         expiresAt: DateTime.now().add(Duration(seconds: catchup ? 45 : 12)),
         playbackTime: DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000),
         catchup: catchup,
+        encrypted: encryption != 0,
         source: 'bkliveinfo',
       );
     } catch (error, stack) {
@@ -183,7 +189,7 @@ class YangshipinProvider implements TvProvider {
     }
   }
 
-  Future<TvStream?> _resolveLegacyStream(TvChannel channel) async {
+  Future<TvStream?> _resolveLegacyStream(TvChannel channel, {required TvQuality quality}) async {
     for (var attempt = 1; attempt <= 1; attempt++) {
       final guid = _guid;
       final requestStartedAt = DateTime.now();
@@ -200,7 +206,7 @@ class YangshipinProvider implements TvProvider {
         }
         final sequence = _nextSequence();
         final requestId = _requestId();
-        final request = _buildRequest(channel, guid);
+        final request = _buildRequest(channel, guid, quality);
         final sdkInput = _md5(_canonicalParameters(request));
         final sdkSign = _openApiSignature(guid, sdkToken, sdkInput, sequence, requestId);
         final headers = _headers(guid, auth.token, json: true)
@@ -226,14 +232,18 @@ class YangshipinProvider implements TvProvider {
         final code = data is Map ? '${data['iretcode'] ?? data['code'] ?? ''}' : '';
         final encryption = data is Map ? int.tryParse('${data['encrypt'] ?? 0}') ?? 0 : 0;
         final url = data is Map ? '${data['playurl'] ?? ''}'.trim() : '';
-        if (encryption != 0) {
-          _logger.warning('${channel.name} 旧接口返回加密直播流（encrypt=$encryption），已停止尝试');
-          return null;
-        }
+        DiagnosticsStore.record('stream_response', {
+          'endpoint': 'get_live_info',
+          'statusCode': response.statusCode,
+          'iretcode': code,
+          'encrypt': encryption,
+          'hasPrimaryUrl': url.isNotEmpty,
+          'candidateCount': url.isNotEmpty && _isAllowedPlaybackUrl(url) ? 1 : 0,
+        });
         if (url.isNotEmpty && code == '0') {
           _recordHttp('get_live_info', response.statusCode, requestStartedAt, 'ok', 1);
-          _logger.info('${channel.name} 已获取直播地址');
-          return TvStream(url: url, headers: const {'Referer': _referer});
+          _logger.info('${channel.name} 已获取直播地址（encrypt=$encryption）');
+          return TvStream(url: url, headers: const {'Referer': _referer}, encrypted: encryption != 0, source: 'get_live_info');
         }
         _recordHttp('get_live_info', response.statusCode, requestStartedAt, 'rejected');
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');
@@ -460,7 +470,7 @@ class YangshipinProvider implements TvProvider {
         if (token != null) 'Yspplayertoken': token,
       };
 
-  Map<String, dynamic> _buildRequest(TvChannel channel, String guid) {
+  Map<String, dynamic> _buildRequest(TvChannel channel, String guid, TvQuality quality) {
     final timestamp = (DateTime.now().millisecondsSinceEpoch + 500) ~/ 1000;
     return {
       'adjust': 1,
@@ -470,7 +480,7 @@ class YangshipinProvider implements TvProvider {
       'channel': 'ysp_tx',
       'cmd': '2',
       'cnlid': channel.cnlid,
-      'defn': 'hd',
+      'defn': quality == TvQuality.high ? 'fhd' : 'hd',
       'devid': 'devid',
       'dtype': '1',
       'encryptVer': '8.1',

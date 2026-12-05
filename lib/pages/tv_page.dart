@@ -4,6 +4,8 @@ import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/navigation/tv_back_policy.dart';
+import '../core/navigation/tv_exit_coordinator.dart';
 import '../core/player/tv_player_controller.dart';
 import '../core/tv/models.dart';
 import '../core/tv/tv_store.dart';
@@ -31,6 +33,11 @@ class _TvPageState extends State<TvPage> {
   Timer? _hideInfoTimer;
   Timer? _progressTimer;
   bool _showInfo = true;
+  late final _exitCoordinator = TvExitCoordinator(
+    stopRefreshing: () async => store.pauseBackgroundRefresh(),
+    stopPlayer: player.disposePlayer,
+    exitPlatform: () => SystemNavigator.pop(),
+  );
 
   TvStore get store => widget.tvStore;
   TvPlayerController get player => widget.player;
@@ -142,8 +149,8 @@ class _TvPageState extends State<TvPage> {
     _programScrollController.animateTo(target.clamp(0.0, _programScrollController.position.maxScrollExtent), duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
   }
 
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
+  KeyEventResult _onRawKey(FocusNode node, RawKeyEvent event) {
+    if (event is! RawKeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowUp) {
       if (_programPanelVisible) {
@@ -179,17 +186,11 @@ class _TvPageState extends State<TvPage> {
       }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
-      if (_programPanelVisible || _panelVisible) {
-        setState(() {
-          _programPanelVisible = false;
-          _panelVisible = false;
-        });
-        return KeyEventResult.handled;
-      }
-      // 没有打开面板时交给系统处理返回键，让 Android 触发 paused，
-      // 从而执行后台暂停逻辑。
-      return KeyEventResult.ignored;
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
+        key == LogicalKeyboardKey.browserBack) {
+      _handleBack();
+      return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight) {
       if (_panelVisible) {
@@ -210,6 +211,28 @@ class _TvPageState extends State<TvPage> {
     return KeyEventResult.ignored;
   }
 
+  void _handleBack() {
+    switch (TvBackPolicy.decide(
+      programPanelVisible: _programPanelVisible,
+      channelPanelVisible: _panelVisible,
+    )) {
+      case TvBackAction.closeProgramPanel:
+        setState(() => _programPanelVisible = false);
+        break;
+      case TvBackAction.closeChannelPanel:
+        setState(() => _panelVisible = false);
+        break;
+      case TvBackAction.exitApplication:
+        unawaited(_exitCoordinator.exit());
+        break;
+    }
+  }
+
+  Future<bool> _onSystemBack() async {
+    _handleBack();
+    return false;
+  }
+
   Future<void> _switchChannel(int offset) async {
     if (store.channels.isEmpty) return;
     store.selectOffset(offset);
@@ -221,23 +244,26 @@ class _TvPageState extends State<TvPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Focus(
-        autofocus: true,
-        focusNode: _focusNode,
-        onKeyEvent: _onKey,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            _buildPlayer(),
-            _buildTopBar(),
-            if (_showInfo) _buildInfoBar(),
-            if (store.loading || (store.resolving && store.stream == null)) _buildLoading(),
-            if (store.error != null && !store.loading) _buildError(),
-            _buildChannelPanel(),
-            _buildProgramPanel(),
-          ],
+    return WillPopScope(
+      onWillPop: _onSystemBack,
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Focus(
+          autofocus: true,
+          focusNode: _focusNode,
+          onKey: _onRawKey,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _buildPlayer(),
+              _buildTopBar(),
+              if (_showInfo) _buildInfoBar(),
+              if (store.loading || (store.resolving && store.stream == null)) _buildLoading(),
+              if (store.error != null && !store.loading) _buildError(),
+              _buildChannelPanel(),
+              _buildProgramPanel(),
+            ],
+          ),
         ),
       ),
     );
