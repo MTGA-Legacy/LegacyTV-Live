@@ -16,6 +16,8 @@ class LocalHlsProxy {
   final HttpClient _client = HttpClient();
   final _logger = LoggerStore.create('HLS代理');
   HttpServer? _server;
+  Future<void>? _startFuture;
+  bool _closing = false;
   int manifestRequests = 0;
   int manifestSuccesses = 0;
   int manifestFailures = 0;
@@ -40,9 +42,25 @@ class LocalHlsProxy {
 
   String? get playlistUrl => _server == null ? null : 'http://127.0.0.1:${_server!.port}/live.m3u8';
 
-  Future<void> start() async {
-    if (_server != null) return;
-    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  Future<void> start() {
+    if (_server != null) return Future<void>.value();
+    return _startFuture ??= _start().whenComplete(() => _startFuture = null);
+  }
+
+  Future<void> _start() async {
+    if (_closing) return;
+    try {
+      _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    } on SocketException catch (error) {
+      _logger.warning('本地播放列表代理启动失败：${error.message}');
+      _server = null;
+      return;
+    }
+    if (_closing) {
+      await _server?.close(force: true);
+      _server = null;
+      return;
+    }
     _server!.listen(_handle, onError: (Object error) => _logger.warning('本地播放列表代理异常：$error'));
   }
 
@@ -202,8 +220,11 @@ class LocalHlsProxy {
   }
 
   Future<void> close() async {
-    await _server?.close(force: true);
+    _closing = true;
+    await _startFuture;
+    final server = _server;
     _server = null;
+    await server?.close(force: true);
     _client.close(force: true);
   }
 }

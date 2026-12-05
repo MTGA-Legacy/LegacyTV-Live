@@ -19,13 +19,20 @@ class DebugServer {
   final TvPlayerController player;
   final _logger = LoggerStore.create('调试接口');
   HttpServer? _server;
+  Future<void>? _startFuture;
+  bool _closing = false;
 
   DebugServer({required this.store, required this.player});
 
   String get url => 'http://${_server?.address.address ?? '0.0.0.0'}:$port';
 
-  Future<void> start() async {
-    if (_server != null) return;
+  Future<void> start() {
+    if (_server != null) return Future<void>.value();
+    return _startFuture ??= _start().whenComplete(() => _startFuture = null);
+  }
+
+  Future<void> _start() async {
+    if (_closing) return;
     final router = Router()
       ..get('/', _index)
       ..get('/api/debug', (_) => _json({
@@ -63,6 +70,11 @@ class DebugServer {
     final handler = const shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(router.call);
     try {
       _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
+      if (_closing) {
+        await _server?.close(force: true);
+        _server = null;
+        return;
+      }
       _logger.info('调试接口已启动 $url');
     } on SocketException catch (error, stack) {
       // 调试端口不能阻塞主界面启动；端口被旧实例占用时只记录诊断。
@@ -97,6 +109,7 @@ class DebugServer {
         'autoRetry': store.autoRetry,
         'providerTitle': store.provider.title,
         'deepDiagnostics': deepDiagnosticsEnabled,
+        'debugServerRunning': _server != null,
         'server': url,
       };
 
@@ -198,7 +211,14 @@ class DebugServer {
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
 
   Future<void> close() async {
-    await _server?.close(force: true);
+    _closing = true;
+    try {
+      await _startFuture;
+    } catch (error) {
+      _logger.warning('等待调试接口启动结束时发生异常：${error.runtimeType}');
+    }
+    final server = _server;
     _server = null;
+    await server?.close(force: true);
   }
 }
