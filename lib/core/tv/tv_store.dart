@@ -231,7 +231,7 @@ class TvStore extends ChangeNotifier {
   }
 
   Future<void> resolveCurrent({DateTime? playbackTime}) async {
-    if (_disposed) return;
+    if (_disposed || _backgroundPaused) return;
     final channel = current;
     if (channel == null) return;
     final generation = ++_resolveGeneration;
