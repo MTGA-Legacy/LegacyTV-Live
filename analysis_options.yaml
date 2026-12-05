@@ -1,0 +1,7 @@
+analyzer:
+  exclude:
+    - packages/fijkplayer_ijkfix/**
+
+linter:
+  rules:
+    unnecessary_import: false

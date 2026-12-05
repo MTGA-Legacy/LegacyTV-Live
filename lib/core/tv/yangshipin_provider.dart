@@ -618,10 +618,10 @@ class YangshipinProvider implements TvProvider {
           reader.skip(tag.wireType);
       }
     }
-    if (title == null || title!.trim().isEmpty || startSeconds == null || endSeconds == null) return null;
-    final start = DateTime.fromMillisecondsSinceEpoch(startSeconds! * 1000, isUtc: true).toLocal();
-    final end = DateTime.fromMillisecondsSinceEpoch(endSeconds! * 1000, isUtc: true).toLocal();
-    return TvProgram(title: title!.trim(), start: start, end: end, group: group);
+    if (title == null || title.trim().isEmpty || startSeconds == null || endSeconds == null) return null;
+    final start = DateTime.fromMillisecondsSinceEpoch(startSeconds * 1000, isUtc: true).toLocal();
+    final end = DateTime.fromMillisecondsSinceEpoch(endSeconds * 1000, isUtc: true).toLocal();
+    return TvProgram(title: title.trim(), start: start, end: end, group: group);
   }
 
   static const _channels = <TvChannel>[

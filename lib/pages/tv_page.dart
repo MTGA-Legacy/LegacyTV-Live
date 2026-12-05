@@ -4,7 +4,6 @@ import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../core/log/logger.dart';
 import '../core/player/tv_player_controller.dart';
 import '../core/tv/models.dart';
 import '../core/tv/tv_store.dart';
@@ -24,7 +23,6 @@ class _TvPageState extends State<TvPage> {
   final _focusNode = FocusNode();
   final _panelScrollController = ScrollController();
   final _programScrollController = ScrollController();
-  final _logger = LoggerStore.create('主界面');
   bool _panelVisible = false;
   int _panelIndex = 0;
   bool _programPanelVisible = false;
