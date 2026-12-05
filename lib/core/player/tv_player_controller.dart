@@ -508,7 +508,14 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> _releasePlayer() async {
-    await _backgroundPauseFuture;
+    // 后台清理可能在 native 状态切换窗口内失败；即使如此也必须继续
+    // 取消 Dart 订阅并调用 release，不能让异常短路原生资源释放。
+    try {
+      await _backgroundPauseFuture;
+    } catch (error, stack) {
+      _logger.warning('等待后台停止完成失败，继续强制释放播放器：${error.runtimeType}');
+      _logger.debug(stack);
+    }
     // 不让一个仍在 prepareAsync 的旧任务跨过 release 继续创建音频轨道。
     try {
       await _queue.timeout(const Duration(seconds: 2));
