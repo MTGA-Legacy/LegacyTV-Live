@@ -1,0 +1,184 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:shelf/shelf.dart' as shelf;
+import 'package:shelf/shelf_io.dart' as shelf_io;
+import 'package:shelf_router/shelf_router.dart';
+
+import '../log/logger.dart';
+import '../player/tv_player_controller.dart';
+import '../tv/models.dart';
+import '../tv/tv_store.dart';
+import 'diagnostics.dart';
+import '../app_info.dart';
+
+class DebugServer {
+  static const port = 10381;
+  final TvStore store;
+  final TvPlayerController player;
+  final _logger = LoggerStore.create('调试接口');
+  HttpServer? _server;
+
+  DebugServer({required this.store, required this.player});
+
+  String get url => 'http://${_server?.address.address ?? '0.0.0.0'}:$port';
+
+  Future<void> start() async {
+    if (_server != null) return;
+    final router = Router()
+      ..get('/', _index)
+      ..get('/api/debug', (_) => _json({
+            'apiVersion': 1,
+            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/deep', '/api/debug/tv'],
+          }))
+      ..get('/api/status', (_) => _json(_status()))
+      ..get('/api/debug/player', (_) => _json(_playerStatus()))
+      ..get('/api/debug/player/metrics', (_) => _json(_playerMetrics()))
+      ..get('/api/debug/diagnosis', (_) => _json(_diagnosis()))
+      ..get('/api/debug/deep', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 80;
+        return _json({
+          'enabled': deepDiagnosticsEnabled,
+          'events': DiagnosticsStore.events(limit: limit),
+        });
+      })
+      ..post('/api/debug/deep/clear', (_) {
+        DiagnosticsStore.clear();
+        return _json({'ok': true, 'enabled': deepDiagnosticsEnabled});
+      })
+      ..get('/api/debug/tv', (_) => _json(_tvStatus()))
+      ..get('/api/logs', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
+        return _json({'logs': LoggerStore.history(limit: limit)});
+      })
+      ..get('/api/logs.txt', (request) {
+        final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
+        return shelf.Response.ok(LoggerStore.lines(limit: limit).join('\n'), headers: {'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store'});
+      })
+      ..post('/api/logs/clear', (_) {
+        LoggerStore.clear();
+        return _json({'ok': true});
+      });
+    final handler = const shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(router.call);
+    _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
+    _logger.info('调试接口已启动 $url');
+  }
+
+  Future<shelf.Response> _index(shelf.Request request) async {
+    try {
+      return shelf.Response.ok(await rootBundle.loadString('assets/web/index.html'), headers: {'content-type': 'text/html; charset=utf-8'});
+    } catch (_) {
+      return shelf.Response.ok('LegacyTV Live debug server');
+    }
+  }
+
+  Map<String, dynamic> _status() => {
+        'app': 'LegacyTV Live',
+        'versionName': legacyVersionName,
+        'versionCode': int.tryParse(legacyVersionCode),
+        'provider': store.provider.id,
+        'channel': store.current?.name,
+        'playerState': player.state.name,
+        'backgroundPaused': player.backgroundPaused || store.backgroundPaused,
+        'decoder': player.decoderMode,
+        'quality': store.quality == TvQuality.high ? 'high' : 'standard',
+        'autoRetry': store.autoRetry,
+        'providerTitle': store.provider.title,
+        'deepDiagnostics': deepDiagnosticsEnabled,
+        'server': url,
+      };
+
+  Map<String, dynamic> _playerStatus() {
+    final base = <String, dynamic>{
+        ..._status(),
+        'nativeState': player.player.state.toString().split('.').last,
+        'currentUrlHost': Uri.tryParse(player.currentUrl)?.host,
+        'resolution': {'width': player.resolution.width, 'height': player.resolution.height},
+        'aspectRatio': player.aspectRatio,
+      };
+    if (!deepDiagnosticsEnabled) return {...base, 'deepDiagnostics': false};
+    return {
+      ...base,
+      'deepDiagnostics': true,
+      'videoRenderStart': player.videoRendered,
+      'audioRenderStart': player.audioRendered,
+      'completed': player.completed,
+      'buffering': player.buffering,
+      'bufferPercent': player.bufferPercent,
+      'currentPositionMs': player.currentPosition.inMilliseconds,
+      'bufferPositionMs': player.bufferPosition.inMilliseconds,
+      'positionAgeMs': player.positionAgeMs,
+      'videoStalled': player.videoStalled,
+      'liveStreamEnded': player.liveStreamEnded,
+      'diagnosis': player.diagnosis,
+    };
+  }
+
+  Map<String, dynamic> _playerMetrics() => {
+        ..._playerStatus(),
+        if (deepDiagnosticsEnabled) ...{
+          'lastNativeEvent': player.lastNativeEvent,
+          'errorMessage': player.errorMessage,
+        },
+      };
+
+  Map<String, dynamic> _diagnosis() {
+    if (!deepDiagnosticsEnabled) {
+      return {'enabled': false, 'diagnosis': 'disabled', 'recommendation': '当前构建已关闭底层诊断'};
+    }
+    final diagnosis = player.diagnosis;
+    final recommendation = switch (diagnosis) {
+      'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
+      'video_decode_stalled' => '音频仍在推进但视频位置停滞，优先检查软解负载、帧率和视频轨。',
+      'catchup_completed' => '回看流已到末尾，返回直播或重新选择节目。',
+      'live_stream_ended' => '直播流意外结束，播放器正在重新连接；若持续出现请检查 CDN 候选和网络。',
+      'player_error' => '播放器进入错误态，检查日志中的播放器错误并切换备用地址。',
+      _ => '暂未检测到明确故障。',
+    };
+    return {
+      'diagnosis': diagnosis,
+      'recommendation': recommendation,
+      'player': _playerMetrics(),
+      'tv': {
+        'channel': store.current?.name,
+        'catchup': store.isCatchup,
+        'streamSource': store.stream?.source,
+        'lastResolveAt': store.lastResolveAt?.toIso8601String(),
+        'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
+        'lastResolveResult': store.lastResolveResult,
+        'lastResolveError': store.lastResolveError,
+        'lastResolveDurationMs': store.lastResolveDurationMs,
+      },
+    };
+  }
+
+  Map<String, dynamic> _tvStatus() => {
+        ..._status(),
+        'channelCount': store.channels.length,
+        'groups': store.groups,
+        'resolving': store.resolving,
+        'error': store.error,
+        // 完整播放 URL 含短时鉴权令牌，深度诊断也不通过局域网接口公开。
+        'streamHost': store.stream == null ? null : Uri.tryParse(store.stream!.url)?.host,
+        'streamCandidateCount': store.stream?.candidates.length ?? 0,
+        'streamSource': store.stream?.source,
+        'catchup': store.isCatchup,
+        'playbackTime': store.playbackTime?.toIso8601String(),
+        'programCount': store.programs.length,
+        'currentProgram': store.currentProgram?.title,
+        'lastResolveAt': store.lastResolveAt?.toIso8601String(),
+        'nextRefreshAt': store.nextRefreshAt?.toIso8601String(),
+        'lastResolveResult': store.lastResolveResult,
+        'lastResolveError': deepDiagnosticsEnabled ? store.lastResolveError : null,
+        'lastResolveDurationMs': store.lastResolveDurationMs,
+        'recentRequest': store.recentRequest,
+      };
+
+  shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
+
+  Future<void> close() async {
+    await _server?.close(force: true);
+    _server = null;
+  }
+}

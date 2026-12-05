@@ -1,0 +1,126 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:legacytv_live/core/network/local_hls_proxy.dart';
+import 'package:legacytv_live/core/settings/preferences.dart';
+import 'package:legacytv_live/core/tv/models.dart';
+import 'package:legacytv_live/core/tv/tv_store.dart';
+
+class _FakeProvider implements TvProvider {
+  final Completer<List<TvProgram>> programs = Completer<List<TvProgram>>();
+  final Completer<void> programsStarted = Completer<void>();
+  int streamRequests = 0;
+
+  @override
+  String get id => 'test';
+
+  @override
+  String get title => '测试';
+
+  @override
+  Future<List<TvChannel>> listChannels() async => const [];
+
+  @override
+  Future<TvStream?> resolveStream(TvChannel channel, {TvQuality quality = TvQuality.high}) async {
+    streamRequests++;
+    return TvStream(
+      url: 'https://live.example.test/stream-$streamRequests.m3u8',
+      candidates: ['https://live.example.test/stream-$streamRequests.m3u8'],
+      source: 'bkliveinfo',
+    );
+  }
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) => resolveStream(channel, quality: quality);
+
+  @override
+  Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date) {
+    if (!programsStarted.isCompleted) programsStarted.complete();
+    return programs.future;
+  }
+}
+
+void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await TvPreferences.init();
+  });
+
+  test('直播地址不等待节目单，令牌续期不要求重建播放器', () async {
+    final provider = _FakeProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(
+        id: 'cctv3',
+        name: 'CCTV-3',
+        cnlid: 'cctv3',
+        channelNumber: 3,
+      );
+    final programsLoaded = Completer<void>();
+    store.addListener(() {
+      if (store.programs.isNotEmpty && !programsLoaded.isCompleted) programsLoaded.complete();
+    });
+
+    final firstResolve = store.resolveCurrent();
+    await provider.programsStarted.future;
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final playbackReadyBeforePrograms = store.stream != null && !store.resolving;
+    expect(provider.programs.isCompleted, isFalse);
+    expect(store.streamNeedsRestart, isTrue);
+    store.consumeStreamRestart();
+
+    await store.resolveCurrent();
+    expect(store.stream?.url, 'https://live.example.test/stream-2.m3u8');
+    expect(store.streamNeedsRestart, isFalse);
+
+    provider.programs.complete(const [TvProgram(title: '测试节目')]);
+    await firstResolve;
+    await programsLoaded.future;
+    expect(playbackReadyBeforePrograms, isTrue);
+    expect(store.programs.single.title, '测试节目');
+    store.dispose();
+  });
+
+  test('本地 HLS 地址保持固定并在请求时使用最新直播清单', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final upstreamRoot = 'http://127.0.0.1:${upstream.port}/channel/';
+    upstream.listen((request) {
+      final name = request.uri.pathSegments.last;
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+        ..write('#EXTM3U\n#EXTINF:5,\n${name.replaceFirst('.m3u8', '.ts')}?token=${name}\n');
+      request.response.close();
+    });
+
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(url: '${upstreamRoot}first.m3u8?auth=one', source: 'bkliveinfo');
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    await proxy.start();
+    final fixedPlaylistUrl = proxy.playlistUrl!;
+
+    Future<String> readPlaylist() async {
+      final request = await client.getUrl(Uri.parse(fixedPlaylistUrl));
+      final response = await request.close();
+      return response.transform(utf8.decoder).join();
+    }
+
+    final first = await readPlaylist();
+    expect(first, contains('${upstreamRoot}first.ts?token=first.m3u8'));
+
+    store.stream = TvStream(url: '${upstreamRoot}second.m3u8?auth=two', source: 'bkliveinfo');
+    final second = await readPlaylist();
+    expect(proxy.playlistUrl, fixedPlaylistUrl);
+    expect(second, contains('${upstreamRoot}second.ts?token=second.m3u8'));
+  });
+}
