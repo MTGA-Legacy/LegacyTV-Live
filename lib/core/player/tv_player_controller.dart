@@ -28,12 +28,15 @@ class TvPlayerController extends ChangeNotifier {
   TvStream? _activeStream;
   int _candidateIndex = 0;
   bool _fallbackInFlight = false;
+  bool _backgroundPaused = false;
+  bool _wasPlayingBeforePause = false;
   Timer? _watchdog;
   Future<void> _queue = Future<void>.value();
 
   String get decoderMode => 'software';
   bool get hardwareDecodeEnabled => false;
   bool get hardwareDecodeFallback => false;
+  bool get backgroundPaused => _backgroundPaused;
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -44,6 +47,7 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> play(TvStream stream) async {
+    if (_backgroundPaused) return;
     final generation = ++_generation;
     _watchdog?.cancel();
     _queue = _queue.then((_) => _playQueued(stream, generation));
@@ -73,7 +77,7 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> _prepareCandidate(TvStream stream, int generation) async {
-    if (generation != _generation || _disposed) return;
+    if (generation != _generation || _disposed || _backgroundPaused) return;
     if (player.state != FijkState.idle) await player.reset();
     await _applyOptions();
     final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
@@ -138,7 +142,7 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   void _onPlayerChanged() {
-    if (_disposed) return;
+    if (_disposed || _backgroundPaused) return;
     final value = player.value;
     if (value.videoRenderStart && !rendered) {
       rendered = true;
@@ -170,9 +174,44 @@ class TvPlayerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 暂停后台播放但保留当前播放器和位置，回到前台后继续播放。
+  Future<void> pauseForBackground() async {
+    if (_disposed || _backgroundPaused) return;
+    _backgroundPaused = true;
+    _generation++;
+    _watchdog?.cancel();
+    _wasPlayingBeforePause = player.isPlayable() && player.state == FijkState.started;
+    if (player.isPlayable()) {
+      try {
+        await player.pause();
+      } catch (error, stack) {
+        _logger.warning('后台暂停播放器失败：$error');
+        _logger.debug(stack);
+      }
+    }
+    notifyListeners();
+  }
+
+  /// 回到前台后恢复暂停的播放器；若播放器已进入错误态，由地址刷新触发重新播放。
+  Future<void> resumeFromBackground() async {
+    if (_disposed || !_backgroundPaused) return;
+    _backgroundPaused = false;
+    if (_wasPlayingBeforePause && player.state == FijkState.paused) {
+      try {
+        await player.start();
+      } catch (error, stack) {
+        _logger.warning('前台恢复播放器失败：$error');
+        _logger.debug(stack);
+      }
+    }
+    _wasPlayingBeforePause = false;
+    notifyListeners();
+  }
+
   Future<void> disposePlayer() async {
     if (_disposed) return;
     _disposed = true;
+    _backgroundPaused = true;
     _generation++;
     _activeStream = null;
     _fallbackInFlight = false;

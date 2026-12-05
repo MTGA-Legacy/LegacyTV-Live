@@ -8,6 +8,7 @@ import '../core/log/logger.dart';
 import '../core/player/tv_player_controller.dart';
 import '../core/tv/models.dart';
 import '../core/tv/tv_store.dart';
+import 'settings_page.dart';
 
 class TvPage extends StatefulWidget {
   final TvStore tvStore;
@@ -52,17 +53,22 @@ class _TvPageState extends State<TvPage> {
   void _onStoreChanged() {
     final channel = store.current;
     final stream = store.stream;
+    final channelChanged = channel != _lastChannel;
     if (channel != null && channel != _lastChannel) {
       _lastChannel = channel;
+      _lastStreamUrl = null;
       _showInfo = true;
       _hideInfoTimer?.cancel();
       _hideInfoTimer = Timer(const Duration(seconds: 4), () {
         if (mounted) setState(() => _showInfo = false);
       });
     }
+    // 频道切换或进入回看时，Store 会先清空 stream；下一个地址必须重新建播。
+    if (stream == null) _lastStreamUrl = null;
     if (stream != null && stream.url != _lastStreamUrl) {
+      final shouldRestart = _lastStreamUrl == null || player.state != TvPlaybackState.playing || channelChanged;
       _lastStreamUrl = stream.url;
-      unawaited(player.play(stream));
+      if (shouldRestart) unawaited(player.play(stream));
     }
     if (mounted) setState(() {});
   }
@@ -176,11 +182,16 @@ class _TvPageState extends State<TvPage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
-      if (_programPanelVisible || _panelVisible) setState(() {
-        _programPanelVisible = false;
-        _panelVisible = false;
-      });
-      return KeyEventResult.handled;
+      if (_programPanelVisible || _panelVisible) {
+        setState(() {
+          _programPanelVisible = false;
+          _panelVisible = false;
+        });
+        return KeyEventResult.handled;
+      }
+      // 没有打开面板时交给系统处理返回键，让 Android 触发 paused，
+      // 从而执行后台暂停逻辑。
+      return KeyEventResult.ignored;
     }
     if (key == LogicalKeyboardKey.arrowRight) {
       if (_panelVisible) {
@@ -195,7 +206,7 @@ class _TvPageState extends State<TvPage> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.contextMenu || key == LogicalKeyboardKey.settings) {
-      _showAbout();
+      _openSettings();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -206,16 +217,8 @@ class _TvPageState extends State<TvPage> {
     store.selectOffset(offset);
   }
 
-  void _showAbout() {
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xff191919),
-        title: const Text('LegacyTV Live', style: TextStyle(color: Colors.white)),
-        content: const Text('央视频电视直播\n\n方向键换台 · OK 打开频道列表\n调试接口：本机 10381 端口', style: TextStyle(color: Colors.white70, height: 1.6)),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
-      ),
-    );
+  void _openSettings() {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SettingsPage(store: store, player: player)));
   }
 
   @override
@@ -232,7 +235,7 @@ class _TvPageState extends State<TvPage> {
             _buildPlayer(),
             _buildTopBar(),
             if (_showInfo) _buildInfoBar(),
-            if (store.loading || store.resolving) _buildLoading(),
+            if (store.loading || (store.resolving && store.stream == null)) _buildLoading(),
             if (store.error != null && !store.loading) _buildError(),
             _buildChannelPanel(),
             _buildProgramPanel(),

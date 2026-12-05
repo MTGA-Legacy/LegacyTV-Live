@@ -62,6 +62,7 @@ class DebugServer {
         'provider': store.provider.id,
         'channel': store.current?.name,
         'playerState': player.state.name,
+        'backgroundPaused': player.backgroundPaused || store.backgroundPaused,
         'decoder': player.decoderMode,
         'server': url,
       };

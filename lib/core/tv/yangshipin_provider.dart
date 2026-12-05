@@ -299,6 +299,13 @@ class YangshipinProvider implements TvProvider {
     return Uint8List.fromList(List<int>.generate(count, (_) => random.nextInt(256)));
   }
 
+  static String _uuidV4Upper() {
+    final bytes = _randomBytes(16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return convert.hex.encode(bytes).toUpperCase();
+  }
+
   _BkKey _createBkCKey(String channelId, int timestamp) {
     final guidBytes = _randomBytes(16);
     final guid = convert.hex.encode(guidBytes);
@@ -345,7 +352,7 @@ class YangshipinProvider implements TvProvider {
     final encrypted = Uint8List.fromList([..._teaPacket(packet, _bkTeaKey), ..._be32(_checksum(packet))]);
     for (var i = 0; i < encrypted.length; i++) encrypted[i] ^= _bkXor[i & 15];
     final encoded = base64.encode(encrypted).replaceAll('+', '_').replaceAll('/', '-').replaceAll('=', '');
-    final flow = '${convert.hex.encode(_randomBytes(16)).toUpperCase()}_$_bkPlatform';
+    final flow = '${_uuidV4Upper()}_$_bkPlatform';
     return _BkKey('--01$encoded', guid, timestamp, flow);
   }
 

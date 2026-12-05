@@ -39,9 +39,39 @@ class LegacyTvApp extends StatefulWidget {
   State<LegacyTvApp> createState() => _LegacyTvAppState();
 }
 
-class _LegacyTvAppState extends State<LegacyTvApp> {
+class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
+  bool _backgrounded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      if (_backgrounded) return;
+      _backgrounded = true;
+      widget.store.pauseBackgroundRefresh();
+      unawaited(widget.player.pauseForBackground());
+    } else if (state == AppLifecycleState.resumed) {
+      if (!_backgrounded) return;
+      _backgrounded = false;
+      unawaited(_resumeFromBackground());
+    }
+  }
+
+  Future<void> _resumeFromBackground() async {
+    // 先让播放器退出后台状态，再允许 Store 重新解析地址，避免刷新回调
+    // 在播放器仍被挂起时被丢弃。
+    await widget.player.resumeFromBackground();
+    widget.store.resumeBackgroundRefresh();
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(widget.player.disposePlayer());
     widget.store.dispose();
     super.dispose();
