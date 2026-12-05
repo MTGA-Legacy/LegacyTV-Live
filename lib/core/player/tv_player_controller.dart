@@ -84,9 +84,12 @@ class TvPlayerController extends ChangeNotifier {
       ..setFormatOption('timeout', 10 * 1000000)
       ..setFormatOption('reconnect', 1)
       ..setFormatOption('max-buffer-size', 2 * 1024 * 1024)
-      ..setPlayerOption('packet-buffering', 0)
-      ..setPlayerOption('infbuf', 0)
-      ..setPlayerOption('framedrop', 5)
+      // 直播流的首个关键帧可能晚于首个音频包。打开 IJK 缓冲，避免软件
+      // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
+      ..setPlayerOption('packet-buffering', 1)
+      ..setPlayerOption('infbuf', 1)
+      // 轻度丢帧只用于追赶直播延迟，避免高丢帧导致画面出现块状损坏。
+      ..setPlayerOption('framedrop', 1)
       ..setPlayerOption('mediacodec', 0)
       ..setPlayerOption('start-on-prepared', 1);
     try {

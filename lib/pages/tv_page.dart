@@ -217,7 +217,8 @@ class _TvPageState extends State<TvPage> {
   Widget _buildInfoBar() {
     final channel = store.current;
     if (channel == null) return const SizedBox.shrink();
-    final now = store.programs.isEmpty ? '节目单暂不可用' : store.programs.first.title;
+    final currentProgram = store.currentProgram;
+    final now = currentProgram?.title ?? (store.programs.isEmpty ? '节目单暂不可用' : store.programs.first.title);
     return Positioned(
       left: 36,
       bottom: 30,

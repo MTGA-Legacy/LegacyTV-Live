@@ -21,6 +21,16 @@ class TvStore extends ChangeNotifier {
   List<String> get groups => channels.map((e) => e.group).toSet().toList(growable: false);
   List<TvChannel> channelsIn(String group) => channels.where((e) => e.group == group).toList(growable: false);
 
+  TvProgram? get currentProgram {
+    final now = DateTime.now();
+    for (final program in programs) {
+      final start = program.start;
+      final end = program.end;
+      if (start != null && end != null && !now.isBefore(start) && now.isBefore(end)) return program;
+    }
+    return programs.isEmpty ? null : programs.first;
+  }
+
   Future<void> load() async {
     loading = true;
     error = null;

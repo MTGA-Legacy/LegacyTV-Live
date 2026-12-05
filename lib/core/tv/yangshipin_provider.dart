@@ -18,6 +18,7 @@ class YangshipinProvider implements TvProvider {
   static const _authUri = 'https://player-api.yangshipin.cn/v1/player/auth';
   static const _openTokenUri = 'https://h5access.yangshipin.cn/web/open/token';
   static const _liveInfoUri = 'https://player-api.yangshipin.cn/v1/player/get_live_info';
+  static const _programUri = 'https://capi.yangshipin.cn/api/yspepg/program';
   static const _referer = 'https://www.yangshipin.cn/tv/home';
   static const _appId = '519748109';
   static const _platform = '5910204';
@@ -245,7 +246,77 @@ class YangshipinProvider implements TvProvider {
   String _truncate(String value) => String.fromCharCodes(value.runes.take(24));
 
   @override
-  Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date) async => const [];
+  Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date) async {
+    final pid = channel.livePidOrCnlid;
+    final localDate = date.toLocal();
+    final day = '${localDate.year.toString().padLeft(4, '0')}'
+        '${localDate.month.toString().padLeft(2, '0')}'
+        '${localDate.day.toString().padLeft(2, '0')}';
+    final uri = Uri.parse('$_programUri/$pid/$day');
+    try {
+      final response = await _client
+          .get(uri, headers: _headers(_guid, null))
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode != 200) {
+        _logger.warning('${channel.name} 节目单 HTTP ${response.statusCode}');
+        return const [];
+      }
+      final programs = _parsePrograms(response.bodyBytes, channel.group);
+      _logger.info('${channel.name} 节目单已加载 ${programs.length} 项');
+      return programs;
+    } catch (error, stack) {
+      _logger.error('${channel.name} 节目单请求异常', error, stack);
+      return const [];
+    }
+  }
+
+  List<TvProgram> _parsePrograms(List<int> bytes, String group) {
+    final reader = _ProtoReader(Uint8List.fromList(bytes));
+    final programs = <TvProgram>[];
+    while (!reader.isDone) {
+      final tag = reader.readTag();
+      if (tag == null) break;
+      switch (tag.fieldNumber) {
+        case 2 when tag.wireType == 2:
+          final program = _parseProgram(reader.readBytes(), group);
+          if (program != null) programs.add(program);
+          break;
+        default:
+          reader.skip(tag.wireType);
+      }
+    }
+    programs.sort((a, b) => (a.start ?? DateTime.fromMillisecondsSinceEpoch(0))
+        .compareTo(b.start ?? DateTime.fromMillisecondsSinceEpoch(0)));
+    return programs;
+  }
+
+  TvProgram? _parseProgram(Uint8List bytes, String group) {
+    final reader = _ProtoReader(bytes);
+    String? title;
+    int? startSeconds;
+    int? endSeconds;
+    while (!reader.isDone) {
+      final tag = reader.readTag();
+      if (tag == null) break;
+      switch (tag.fieldNumber) {
+        case 2 when tag.wireType == 2:
+          title = reader.readString();
+          break;
+        case 3 when tag.wireType == 0:
+          startSeconds = reader.readVarint();
+          break;
+        case 4 when tag.wireType == 0:
+          endSeconds = reader.readVarint();
+          break;
+        default:
+          reader.skip(tag.wireType);
+      }
+    }
+    if (title == null || title!.trim().isEmpty || startSeconds == null || endSeconds == null) return null;
+    final start = DateTime.fromMillisecondsSinceEpoch(startSeconds! * 1000, isUtc: true).toLocal();
+    final end = DateTime.fromMillisecondsSinceEpoch(endSeconds! * 1000, isUtc: true).toLocal();
+    return TvProgram(title: title!.trim(), start: start, end: end, group: group);
+  }
 
   static const _channels = <TvChannel>[
     TvChannel(id: 'cctv1', name: 'CCTV-1 综合', alias: 'CCTV1', cnlid: '2024078201', livePid: '600001859', channelNumber: 1),
@@ -278,4 +349,80 @@ class _AuthResult {
   final String token;
   final String timestamp;
   const _AuthResult(this.token, this.timestamp);
+}
+
+class _ProtoTag {
+  final int fieldNumber;
+  final int wireType;
+  const _ProtoTag(this.fieldNumber, this.wireType);
+}
+
+/// 央视频节目单是 protobuf 二进制响应。这里仅读取节目单需要的字段，
+/// 避免给 API19 设备增加 protobuf runtime 依赖。
+class _ProtoReader {
+  final Uint8List bytes;
+  int offset = 0;
+
+  _ProtoReader(this.bytes);
+
+  bool get isDone => offset >= bytes.length;
+
+  _ProtoTag? readTag() {
+    if (isDone) return null;
+    final tag = readVarint();
+    final fieldNumber = tag >> 3;
+    final wireType = tag & 0x07;
+    if (fieldNumber == 0) throw const FormatException('protobuf field number is zero');
+    return _ProtoTag(fieldNumber, wireType);
+  }
+
+  int readVarint() {
+    var value = 0;
+    var shift = 0;
+    while (!isDone && shift < 64) {
+      final byte = bytes[offset++];
+      value |= (byte & 0x7f) << shift;
+      if ((byte & 0x80) == 0) return value;
+      shift += 7;
+    }
+    throw const FormatException('invalid protobuf varint');
+  }
+
+  Uint8List readBytes() {
+    final length = readVarint();
+    if (length < 0 || offset + length > bytes.length) {
+      throw const FormatException('invalid protobuf length');
+    }
+    final value = Uint8List.sublistView(bytes, offset, offset + length);
+    offset += length;
+    return value;
+  }
+
+  String readString() => utf8.decode(readBytes(), allowMalformed: true);
+
+  void skip(int wireType) {
+    switch (wireType) {
+      case 0:
+        readVarint();
+        return;
+      case 1:
+        _skipBytes(8);
+        return;
+      case 2:
+        _skipBytes(readVarint());
+        return;
+      case 5:
+        _skipBytes(4);
+        return;
+      default:
+        throw FormatException('unsupported protobuf wire type: $wireType');
+    }
+  }
+
+  void _skipBytes(int count) {
+    if (count < 0 || offset + count > bytes.length) {
+      throw const FormatException('invalid protobuf field length');
+    }
+    offset += count;
+  }
 }

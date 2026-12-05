@@ -83,6 +83,8 @@ class DebugServer {
         'resolving': store.resolving,
         'error': store.error,
         'stream': store.stream?.url,
+        'programCount': store.programs.length,
+        'currentProgram': store.currentProgram?.title,
       };
 
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
