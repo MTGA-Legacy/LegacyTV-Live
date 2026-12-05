@@ -35,14 +35,15 @@ Future<void> main() async {
   final debug = DebugServer(store: store, player: player);
   unawaited(debug.start());
 
-  runApp(LegacyTvApp(store: store, player: player, hlsProxy: hlsProxy));
+  runApp(LegacyTvApp(store: store, player: player, hlsProxy: hlsProxy, debug: debug));
 }
 
 class LegacyTvApp extends StatefulWidget {
   final TvStore store;
   final TvPlayerController player;
   final LocalHlsProxy hlsProxy;
-  const LegacyTvApp({super.key, required this.store, required this.player, required this.hlsProxy});
+  final DebugServer debug;
+  const LegacyTvApp({super.key, required this.store, required this.player, required this.hlsProxy, required this.debug});
 
   @override
   State<LegacyTvApp> createState() => _LegacyTvAppState();
@@ -63,6 +64,7 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.detached) {
       widget.store.pauseBackgroundRefresh();
       unawaited(widget.player.disposePlayer());
+      unawaited(widget.debug.close());
       return;
     }
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
@@ -94,6 +96,7 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
 
   Future<void> _disposeResources() async {
     await widget.player.disposePlayer();
+    await widget.debug.close();
     await widget.hlsProxy.close();
     widget.store.dispose();
   }

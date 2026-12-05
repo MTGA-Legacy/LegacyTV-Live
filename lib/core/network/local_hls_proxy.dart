@@ -144,7 +144,10 @@ class LocalHlsProxy {
       builder.add(chunk);
       return builder;
     }).then((builder) => builder.takeBytes());
-    return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), uri);
+    // 相对分片必须以最终重定向地址为基址。使用请求前的地址会让 CDN
+    // 重定向后的 playlist 解析到错误主机，表现为有声无画面或持续卡顿。
+    final effectiveUri = response.redirects.isEmpty ? uri : response.redirects.last.location;
+    return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), effectiveUri);
   }
 
   Uri? _firstVariant(String text, Uri base) {

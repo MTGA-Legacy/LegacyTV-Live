@@ -127,7 +127,10 @@ class TvPlayerController extends ChangeNotifier {
       videoOutputFps = (metrics['videoOutputFps'] as num?)?.toDouble() ?? 0;
       videoCachedDurationMs = (metrics['videoCachedDurationMs'] as num?)?.toInt();
       audioCachedDurationMs = (metrics['audioCachedDurationMs'] as num?)?.toInt();
-      final noVideoFrames = videoDecodeFps <= 0 && videoOutputFps <= 0;
+      // 旧版 IJK 的指标接口可能始终返回 0。只有视频位置也持续不变时，
+      // 才把它视为解码停滞，避免正常播放被误触发恢复流程。
+      final noVideoFrames =
+          videoDecodeFps <= 0 && videoOutputFps <= 0 && (positionAgeMs ?? 0) >= 3000;
       if (noVideoFrames) {
         _zeroVideoFpsSince ??= DateTime.now();
       } else {
@@ -193,7 +196,15 @@ class TvPlayerController extends ChangeNotifier {
     if (_backgroundPaused) return;
     final generation = ++_generation;
     _watchdog?.cancel();
-    _queue = _queue.then((_) => _playQueued(stream, generation));
+    // 前一次 prepare 失败不能让 Future 队列进入 rejected 状态，否则后续
+    // 切台会全部跳过。先消费旧错误，再执行本次播放。
+    _queue = _queue.then<void>(
+      (_) => _playQueued(stream, generation),
+      onError: (Object error, StackTrace stack) {
+        _logger.warning('清理上一次播放队列错误：${error.runtimeType}');
+        return _playQueued(stream, generation);
+      },
+    );
     return _queue;
   }
 

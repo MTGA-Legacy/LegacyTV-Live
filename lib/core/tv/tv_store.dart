@@ -341,14 +341,16 @@ class TvStore extends ChangeNotifier {
   }
 
   Future<List<TvProgram>> _refreshPrograms(TvChannel channel, DateTime date, List<TvProgram> stalePrograms) async {
-    final refreshKey = '${provider.id}:${channel.id}';
+    final currentProvider = provider;
+    final providerId = currentProvider.id;
+    final refreshKey = '$providerId:${channel.id}';
     if (_programRefreshKey == refreshKey) return stalePrograms;
     _programRefreshKey = refreshKey;
     try {
-      final programs = await provider.listPrograms(channel, date);
+      final programs = await currentProvider.listPrograms(channel, date);
       if (programs.isNotEmpty) {
-        await TvPreferences.savePrograms(provider.id, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
-        if (current?.id == channel.id) {
+        await TvPreferences.savePrograms(providerId, channel.id, date, jsonEncode({'savedAt': DateTime.now().toIso8601String(), 'programs': programs.map((item) => item.toJson()).toList(growable: false)}));
+        if (current?.id == channel.id && provider.id == providerId) {
           this.programs = programs;
           _programsLoadedAt = DateTime.now();
           notifyListeners();
@@ -420,6 +422,11 @@ class TvStore extends ChangeNotifier {
     _refreshTimer = null;
     _nextRefreshAt = null;
     _resolveGeneration++;
+    // 直播地址是短时令牌，后台期间不能在恢复时复用旧 URL。
+    stream = null;
+    _streamNeedsRestart = true;
+    resolving = false;
+    notifyListeners();
   }
 
   /// 应用回到前台时重新获取一次直播令牌；播放中的播放器由控制器负责恢复。
