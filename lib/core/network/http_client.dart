@@ -44,7 +44,16 @@ class LegacyTlsOverrides extends HttpOverrides {
     'github.com',
   };
 
+  static bool _isLegacyHost(String host) {
+    final normalized = host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+    if (hosts.contains(normalized)) return true;
+    // Android 4.4 设备的系统 CA 经常无法验证央视频 CDN 的中间证书。
+    // 只放行央视频自己的域名后缀，避免把证书校验关闭到任意站点。
+    const suffixes = <String>['.ysp.cctv.cn', '.cctv.cn', '.cctv.com', '.yangshipin.cn'];
+    return suffixes.any((suffix) => normalized.endsWith(suffix));
+  }
+
   @override
   HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(context)
-    ..badCertificateCallback = (cert, host, port) => hosts.contains(host.toLowerCase());
+    ..badCertificateCallback = (cert, host, port) => _isLegacyHost(host);
 }
