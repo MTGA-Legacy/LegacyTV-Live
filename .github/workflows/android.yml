@@ -101,12 +101,18 @@ jobs:
           expected_package="com.mtgalegacy.legacytv"
           expected_certificate=""
           for apk in build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk; do
-            metadata="$("$aapt" dump badging "$apk" | head -n 1)"
-            [[ "$metadata" == *"name='$expected_package'"* ]]
-            [[ "$metadata" == *"versionCode='$LEGACYTV_BUILD_NUMBER'"* ]]
-            [[ "$metadata" == *"versionName='$LEGACYTV_BUILD_NAME'"* ]]
-            certificate="$("$apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-            test -n "$certificate"
+            metadata_file="$(mktemp)"
+            certs_file="$(mktemp)"
+            "$aapt" dump badging "$apk" > "$metadata_file"
+            "$apksigner" verify --print-certs "$apk" > "$certs_file"
+            metadata="$(sed -n '1p' "$metadata_file")"
+            certificate="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$certs_file")"
+            rm -f "$metadata_file" "$certs_file"
+            echo "$metadata"
+            [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
+            [[ "$metadata" == *"versionCode='$LEGACYTV_BUILD_NUMBER'"* ]] || { echo 'versionCode mismatch' >&2; exit 1; }
+            [[ "$metadata" == *"versionName='$LEGACYTV_BUILD_NAME'"* ]] || { echo 'versionName mismatch' >&2; exit 1; }
+            test -n "$certificate" || { echo 'missing signing certificate' >&2; exit 1; }
             if [[ -z "$expected_certificate" ]]; then
               expected_certificate="$certificate"
             else
