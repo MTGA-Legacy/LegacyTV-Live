@@ -109,7 +109,7 @@ jobs:
             "$aapt" dump badging "$apk" > "$metadata_file"
             "$apksigner" verify --print-certs "$apk" > "$certs_file" 2>&1
             metadata="$(sed -n '1p' "$metadata_file")"
-            certificate="$(grep -Eo '([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}' "$certs_file" | sed -n '1p' || true)"
+            certificate="$(grep -Eo '[0-9A-Fa-f]{64}' "$certs_file" | sed -n '1p' || true)"
             echo "$metadata"
             [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
             [[ "$metadata" == *"versionCode='$base_version_code'"* ||
