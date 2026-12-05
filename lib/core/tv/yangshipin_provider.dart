@@ -315,7 +315,18 @@ class YangshipinProvider implements TvProvider {
         _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt!, 'rejected', allowed ? 1 : 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');
       } catch (error, stack) {
-        _recordHttp('get_live_info', null, streamRequestStartedAt ?? requestStartedAt, 'exception', details: {'quality': quality.key, 'defn': defn, 'stage': 'stream'});
+        final startedAt = streamRequestStartedAt ?? requestStartedAt;
+        _recordHttp(
+          streamRequestStartedAt == null ? 'legacy_resolve' : 'get_live_info',
+          null,
+          startedAt,
+          'exception',
+          details: {
+            'quality': quality.key,
+            'defn': defn,
+            'stage': streamRequestStartedAt == null ? 'fallback' : 'stream',
+          },
+        );
         _logger.error('${channel.name} 请求异常（第 $attempt 次）', error, stack);
       }
     }
