@@ -55,6 +55,7 @@ class TvPlayerController extends ChangeNotifier {
   int? videoDecoder;
   int? seekLoadDurationMs;
   bool _videoMetricsSupported = false;
+  int _lastProxyMediaFailures = 0;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
   String? _lastNativeEvent;
@@ -66,6 +67,7 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _queue = Future<void>.value();
   Future<void>? _disposeFuture;
   Future<void>? _backgroundPauseFuture;
+  bool _mutedForBackground = false;
   Future<void>? _streamResetFuture;
   DateTime? _lastRefreshRecoveryAt;
 
@@ -174,6 +176,10 @@ class TvPlayerController extends ChangeNotifier {
       } else {
         _zeroVideoFpsSince = null;
       }
+      final proxyDiagnostics = hlsProxy?.diagnostics;
+      final proxyMediaFailures = (proxyDiagnostics?['consecutiveMediaFailures'] as num?)?.toInt() ?? 0;
+      final proxyFailureRaised = proxyMediaFailures > _lastProxyMediaFailures;
+      _lastProxyMediaFailures = proxyMediaFailures;
       DiagnosticsStore.record('player_metrics', {
         'videoDecodeFps': videoDecodeFps,
         'videoOutputFps': videoOutputFps,
@@ -190,9 +196,11 @@ class TvPlayerController extends ChangeNotifier {
         'positionMs': currentPosition.inMilliseconds,
         'positionAgeMs': positionAgeMs,
         'buffering': buffering,
+        'proxyMediaFailures': proxyMediaFailures,
       });
       final prolongedBuffering = rendered && bufferingAgeMs != null && bufferingAgeMs! >= 8000;
-      if ((videoOutputStalled || prolongedBuffering) && autoRetry) await _recoverVideoStall();
+      final proxyMediaFailed = rendered && proxyMediaFailures >= 2 && proxyFailureRaised;
+      if ((videoOutputStalled || prolongedBuffering || proxyMediaFailed) && autoRetry) await _recoverVideoStall();
       if (!_disposed) notifyListeners();
     } catch (error) {
       _logger.warning('读取 IJK 视频指标失败（${error.runtimeType}）');
@@ -201,6 +209,15 @@ class TvPlayerController extends ChangeNotifier {
 
   Future<void> _recoverVideoStall() async {
     if (_stallRecoveryInFlight || _disposed || _backgroundPaused) return;
+    final now = DateTime.now();
+    final lastRecovery = _lastRefreshRecoveryAt;
+    if (lastRecovery != null && now.difference(lastRecovery) < const Duration(seconds: 6)) {
+      DiagnosticsStore.record('video_stall_recovery_suppressed', {
+        'cooldownMs': 6000 - now.difference(lastRecovery).inMilliseconds,
+      });
+      return;
+    }
+    _lastRefreshRecoveryAt = now;
     final generation = _generation;
     _stallRecoveryInFlight = true;
     _zeroVideoFpsSince = null;
@@ -328,6 +345,7 @@ class TvPlayerController extends ChangeNotifier {
     firstVideoFrameDelayMs = null;
     _zeroVideoFpsSince = null;
     _videoMetricsSupported = false;
+    _lastProxyMediaFailures = 0;
     videoDecodeFps = 0;
     videoOutputFps = 0;
     videoCachedDurationMs = null;
@@ -444,16 +462,20 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _applyOptions() async {
     final options = FijkOption()
       ..setHostOption('request-screen-on', 1)
-      ..setFormatOption('analyzeduration', 2000000)
-      ..setFormatOption('probesize', 5 * 1024 * 1024)
+      // 央视频媒体清单已经由本地代理拍平；降低探测窗口可以避免老电视
+      // 首次进入时无意义地等待数秒。
+      ..setFormatOption('analyzeduration', 500000)
+      ..setFormatOption('probesize', 1 * 1024 * 1024)
       ..setFormatOption('rw_timeout', 10 * 1000000)
       ..setFormatOption('timeout', 10 * 1000000)
       ..setFormatOption('reconnect', 1)
-      ..setFormatOption('max-buffer-size', 2 * 1024 * 1024)
+      // infbuf=1 会让输入缓存无限增长；在 API19 电视上会表现为先能播，
+      // 几十秒后音视频一起停住。使用有限缓存配合轻度丢帧，避免内存堆积。
+      ..setFormatOption('max-buffer-size', 4 * 1024 * 1024)
       // 直播流的首个关键帧可能晚于首个音频包。打开 IJK 缓冲，避免软件
       // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
       ..setPlayerOption('packet-buffering', 1)
-      ..setPlayerOption('infbuf', 1)
+      ..setPlayerOption('infbuf', 0)
       // 轻度丢帧只用于追赶直播延迟，避免高丢帧导致画面出现块状损坏。
       ..setPlayerOption('framedrop', 1)
       ..setPlayerOption('mediacodec', 0)
@@ -571,6 +593,15 @@ class TvPlayerController extends ChangeNotifier {
 
   Future<void> _stopForBackground() async {
     final nativeState = player.state;
+    // 先静音再停止。老 IJK 在 stop/reset 返回后可能还有一小段音频尾巴，
+    // 这一步保证切到后台后不会继续出声；恢复前台时再恢复音量。
+    try {
+      await player.setVolume(0);
+      _mutedForBackground = true;
+    } catch (muteError, muteStack) {
+      _logger.warning('后台播放器静音失败：${muteError.runtimeType}');
+      _logger.debug(muteStack);
+    }
     try {
       if (nativeState == FijkState.initialized) {
         await player.reset();
@@ -605,6 +636,15 @@ class TvPlayerController extends ChangeNotifier {
     if (_disposed || !_backgroundPaused) return;
     _backgroundPaused = false;
     _backgroundPauseFuture = null;
+    if (_mutedForBackground) {
+      try {
+        await player.setVolume(1);
+      } catch (error, stack) {
+        _logger.warning('前台恢复播放器音量失败：${error.runtimeType}');
+        _logger.debug(stack);
+      }
+      _mutedForBackground = false;
+    }
     if (_metricsTimer == null || !_metricsTimer!.isActive) {
       _metricsTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_sampleVideoMetrics()));
     }

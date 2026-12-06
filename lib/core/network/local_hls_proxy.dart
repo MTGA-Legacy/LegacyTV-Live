@@ -31,6 +31,17 @@ class LocalHlsProxy {
   int? lastCandidateStatusCode;
   int? lastCandidateDurationMs;
   bool? lastCandidateSuccess;
+  int mediaRequests = 0;
+  int mediaSuccesses = 0;
+  int mediaFailures = 0;
+  int consecutiveMediaFailures = 0;
+  int? lastMediaStatusCode;
+  int? lastMediaDurationMs;
+  int? lastVariantWidth;
+  int? lastVariantHeight;
+  String? lastVariantQuality;
+  int? lastMediaSequence;
+  int? lastSegmentCount;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -46,6 +57,17 @@ class LocalHlsProxy {
         'lastCandidateStatusCode': lastCandidateStatusCode,
         'lastCandidateDurationMs': lastCandidateDurationMs,
         'lastCandidateSuccess': lastCandidateSuccess,
+        'mediaRequests': mediaRequests,
+        'mediaSuccesses': mediaSuccesses,
+        'mediaFailures': mediaFailures,
+        'consecutiveMediaFailures': consecutiveMediaFailures,
+        'lastMediaStatusCode': lastMediaStatusCode,
+        'lastMediaDurationMs': lastMediaDurationMs,
+        'lastVariantWidth': lastVariantWidth,
+        'lastVariantHeight': lastVariantHeight,
+        'lastVariantQuality': lastVariantQuality,
+        'lastMediaSequence': lastMediaSequence,
+        'lastSegmentCount': lastSegmentCount,
       };
 
   LocalHlsProxy({required this.store});
@@ -129,8 +151,11 @@ class LocalHlsProxy {
         // 交给 IJK，variant 地址不会经过本地代理，短令牌过期后会出现“有
         // 声无画面、十秒冻结”。这里拍平一层，只把媒体清单交给播放器。
         final variant = _firstVariant(fetched.text, fetched.uri, stream.quality);
+        lastVariantWidth = variant?.width;
+        lastVariantHeight = variant?.height;
+        lastVariantQuality = stream.quality.key;
         if (variant != null) {
-          fetched = await _fetchManifest(variant, stream);
+          fetched = await _fetchManifest(variant.uri, stream);
           lastStatusCode = fetched.statusCode;
           if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
             _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
@@ -139,6 +164,8 @@ class LocalHlsProxy {
         }
 
         final manifest = fetched.text;
+        lastMediaSequence = _mediaSequence(manifest);
+        lastSegmentCount = _segmentCount(manifest);
         encryptionMethods.addAll(RegExp(r'^#EXT-X-KEY:METHOD=([^,]+)', multiLine: true)
             .allMatches(manifest)
             .map((match) => match.group(1)!.trim()));
@@ -175,6 +202,11 @@ class LocalHlsProxy {
           'referenceCount': RegExp(r'^(?!#).+', multiLine: true).allMatches(manifest).length,
           'keyMethods': encryptionMethods.toList(growable: false),
           'flattenedVariant': variant != null,
+          'variantWidth': lastVariantWidth,
+          'variantHeight': lastVariantHeight,
+          'quality': stream.quality.key,
+          'mediaSequence': lastMediaSequence,
+          'segmentCount': lastSegmentCount,
         });
         return;
       } catch (error) {
@@ -218,6 +250,7 @@ class LocalHlsProxy {
       return;
     }
     final startedAt = DateTime.now();
+    mediaRequests++;
     try {
       final upstreamRequest = await _client.getUrl(sourceUri).timeout(const Duration(seconds: 4));
       final stream = store.stream;
@@ -234,12 +267,18 @@ class LocalHlsProxy {
         'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
         'success': status >= 200 && status < 300,
       });
+      lastMediaStatusCode = status;
+      lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
       if (status < 200 || status >= 300) {
+        mediaFailures++;
+        consecutiveMediaFailures++;
         await upstream.drain<void>();
         request.response.statusCode = status;
         await request.response.close();
         return;
       }
+      mediaSuccesses++;
+      consecutiveMediaFailures = 0;
       request.response
         ..statusCode = status
         ..headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate')
@@ -250,6 +289,10 @@ class LocalHlsProxy {
       if (contentLength >= 0) request.response.contentLength = contentLength;
       await upstream.pipe(request.response);
     } catch (error) {
+      mediaFailures++;
+      consecutiveMediaFailures++;
+      lastMediaStatusCode = null;
+      lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
       DiagnosticsStore.record('hls_segment', {
         'host': sourceUri.host,
         'statusCode': null,
@@ -297,10 +340,9 @@ class LocalHlsProxy {
     return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), effectiveUri);
   }
 
-  Uri? _firstVariant(String text, Uri base, TvQuality quality) {
+  _HlsVariant? _firstVariant(String text, Uri base, TvQuality quality) {
     final lines = text.split(RegExp(r'\r?\n'));
-    Uri? fallback;
-    Uri? selected;
+    _HlsVariant? selected;
     var selectedScore = 1 << 30;
     final targetHeight = quality == TvQuality.high ? 1080 : 720;
     for (var index = 0; index < lines.length; index++) {
@@ -310,23 +352,31 @@ class LocalHlsProxy {
         final value = lines[next].trim();
         if (value.isEmpty || value.startsWith('#')) continue;
         final uri = _resolvePlaylistUri(base, value);
-        fallback ??= uri;
         final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
+        final width = int.tryParse(resolution?.group(1) ?? '');
         final height = int.tryParse(resolution?.group(2) ?? '');
+        final candidate = _HlsVariant(uri, width, height);
         final score = height == null
             ? 100000
             : height > targetHeight
                 ? 10000 + height - targetHeight
                 : targetHeight - height;
         if (score < selectedScore) {
-          selected = uri;
+          selected = candidate;
           selectedScore = score;
         }
         break;
       }
     }
-    return selected ?? fallback;
+    return selected;
   }
+
+  int? _mediaSequence(String text) {
+    final match = RegExp(r'^#EXT-X-MEDIA-SEQUENCE:(\d+)', multiLine: true).firstMatch(text);
+    return int.tryParse(match?.group(1) ?? '');
+  }
+
+  int _segmentCount(String text) => RegExp(r'^(?!#).+', multiLine: true).allMatches(text).length;
 
   Uri _resolvePlaylistUri(Uri base, String value) {
     final resolved = base.resolve(value);
@@ -379,4 +429,12 @@ class _HlsManifest {
   final Uri uri;
 
   const _HlsManifest(this.statusCode, this.text, this.uri);
+}
+
+class _HlsVariant {
+  final Uri uri;
+  final int? width;
+  final int? height;
+
+  const _HlsVariant(this.uri, this.width, this.height);
 }
