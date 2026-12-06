@@ -131,25 +131,41 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     void startFallback() {
       if (fallback != null || result.isCompleted) return;
       fallback = _resolveLegacyStream(channel, quality: quality);
-      fallback!.then((stream) {
-        fallbackDone = true;
-        if (stream != null && !result.isCompleted) result.complete(stream);
-        finishIfEmpty();
-      });
+      fallback!.then(
+        (stream) {
+          fallbackDone = true;
+          if (stream != null && !result.isCompleted) result.complete(stream);
+          finishIfEmpty();
+        },
+        onError: (Object error, StackTrace stack) {
+          fallbackDone = true;
+          _logger.warning('${channel.name} 旧直播接口回退失败（${error.runtimeType}）');
+          finishIfEmpty();
+        },
+      );
     }
 
     fallbackTimer = Timer(_legacyFallbackDelay, startFallback);
-    primary.then((stream) {
-      primaryDone = true;
-      fallbackTimer?.cancel();
-      if (stream != null && !result.isCompleted) {
-        result.complete(stream);
-      } else {
-        // 首选接口明确返回空时，不再等待延迟窗口。
+    primary.then(
+      (stream) {
+        primaryDone = true;
+        fallbackTimer?.cancel();
+        if (stream != null && !result.isCompleted) {
+          result.complete(stream);
+        } else {
+          // 首选接口明确返回空时，不再等待延迟窗口。
+          startFallback();
+        }
+        finishIfEmpty();
+      },
+      onError: (Object error, StackTrace stack) {
+        primaryDone = true;
+        fallbackTimer?.cancel();
+        _logger.warning('${channel.name} 首选直播接口异常（${error.runtimeType}），启动旧接口回退');
         startFallback();
-      }
-      finishIfEmpty();
-    });
+        finishIfEmpty();
+      },
+    );
     return result.future;
   }
 
