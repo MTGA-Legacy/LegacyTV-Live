@@ -12,23 +12,30 @@ mkdir -p "$OUTPUT_DIR"
 fetch() {
   endpoint=$1
   output=$2
-  curl -fsS --connect-timeout 2 --max-time 8 "${BASE_URL}${endpoint}" > "${OUTPUT_DIR}/${output}"
+  if curl -fsS --connect-timeout 2 --max-time 8 "${BASE_URL}${endpoint}" > "${OUTPUT_DIR}/${output}"; then
+    return 0
+  fi
+  # 电视端口可能因播放器重启短暂不可用；保留失败点并继续采集，
+  # 避免一次网络抖动让整晚的诊断任务提前退出。
+  printf '{"ok":false,"endpoint":"%s","error":"request_failed"}\n' "$endpoint" > "${OUTPUT_DIR}/${output}"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$endpoint" >> "${OUTPUT_DIR}/request-failures.log"
+  return 1
 }
 
-fetch /api/status status.json
-fetch /api/debug/diagnosis diagnosis-initial.json
-fetch /api/debug/player/metrics metrics-initial.json
-fetch /api/debug/tv tv-initial.json
-fetch /api/logs.txt logs-initial.txt
+fetch /api/status status.json || true
+fetch /api/debug/diagnosis diagnosis-initial.json || true
+fetch /api/debug/player/metrics metrics-initial.json || true
+fetch /api/debug/tv tv-initial.json || true
+fetch /api/logs.txt logs-initial.txt || true
 
 end_time=$(( $(date +%s) + DURATION_SECONDS ))
 while [ "$(date +%s)" -lt "$end_time" ]; do
   timestamp=$(date +%Y%m%d-%H%M%S)
-  curl -fsS --connect-timeout 2 --max-time 8 "${BASE_URL}/api/debug/diagnosis" > "${OUTPUT_DIR}/diagnosis-${timestamp}.json"
-  curl -fsS --connect-timeout 2 --max-time 8 "${BASE_URL}/api/debug/player/metrics" > "${OUTPUT_DIR}/metrics-${timestamp}.json"
+  fetch /api/debug/diagnosis "diagnosis-${timestamp}.json" || true
+  fetch /api/debug/player/metrics "metrics-${timestamp}.json" || true
   sleep "$INTERVAL_SECONDS"
 done
 
-fetch /api/logs.txt logs-final.txt
-fetch /api/debug/deep?limit=100 deep-final.json
+fetch /api/logs.txt logs-final.txt || true
+fetch '/api/debug/deep?limit=100' deep-final.json || true
 echo "诊断采集完成：${OUTPUT_DIR}"
