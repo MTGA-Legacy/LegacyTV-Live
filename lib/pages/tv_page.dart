@@ -201,7 +201,8 @@ class _TvPageState extends State<TvPage> {
     }
     if (key == LogicalKeyboardKey.escape ||
         key == LogicalKeyboardKey.goBack ||
-        key == LogicalKeyboardKey.browserBack) {
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.backspace) {
       _handleBack();
       return KeyEventResult.handled;
     }

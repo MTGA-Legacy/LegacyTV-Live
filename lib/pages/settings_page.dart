@@ -70,6 +70,7 @@ class _SettingsPageState extends State<SettingsPage> {
     if (key == LogicalKeyboardKey.escape ||
         key == LogicalKeyboardKey.goBack ||
         key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.backspace ||
         key == LogicalKeyboardKey.arrowLeft) {
       Navigator.of(context).pop();
       return KeyEventResult.handled;
@@ -131,9 +132,13 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) => PopScope(
-        // 系统 Back 事件由 Navigator 返回上一层；遥控器 RawKey 仍走
-        // _dispatchKey，二者都不会直接触发根页面退出。
-        canPop: true,
+        // 统一拦截系统 Back，再显式返回上一层。部分 Android 4.4 电视
+        // 会把遥控器 Back 直接交给根 Navigator；显式 pop 可以避免它
+        // 穿透设置页而退出整个应用。
+        canPop: false,
+        onPopInvoked: (didPop) {
+          if (!didPop && Navigator.of(context).canPop()) Navigator.of(context).pop();
+        },
         child: Scaffold(
         backgroundColor: const Color(0xff101010),
         // 返回键由页面的统一焦点处理，AppBar 不再放置可抢焦点的按钮。
