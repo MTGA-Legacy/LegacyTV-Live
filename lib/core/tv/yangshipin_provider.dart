@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:convert/convert.dart' as convert;
 import 'package:crypto/crypto.dart';
 import 'package:encrypt/encrypt.dart' as encrypt;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart' as http_io;
 
 import '../log/logger.dart';
 import '../debug/diagnostics.dart';
@@ -55,9 +57,22 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   late final String _guid = 'legacytv_${DateTime.now().millisecondsSinceEpoch ~/ 1000}_${_randomString()}';
   String? _sdkToken;
   DateTime? _sdkTokenExpiresAt;
+  Duration _serverClockOffset = Duration.zero;
   int _sequence = 0;
 
-  YangshipinProvider({http.Client? client}) : _client = client ?? http.Client();
+  YangshipinProvider({http.Client? client}) : _client = client ?? _createClient();
+
+  /// Android 4.4 的默认连接池容易长时间复用已经失效的 CDN/TLS 连接。
+  /// Provider 自己使用一个小连接池，并给连接和空闲 socket 设置上限，
+  /// 避免频道切换或短时令牌刷新被旧连接拖住。
+  static http.Client _createClient() {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 8)
+      ..maxConnectionsPerHost = 4
+      ..userAgent = 'LegacyTV-Live/7 (Android TV; Android 4.4)';
+    return http_io.IOClient(client);
+  }
 
   @override
   Future<void> close() async => _client.close();
@@ -76,7 +91,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
 
   @override
   Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
-    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final nowSeconds = _clockNow().millisecondsSinceEpoch ~/ 1000;
     final playbackSeconds = playbackTime == null
         ? math.max(0, nowSeconds - _liveTimeshiftHoldbackSeconds)
         : playbackTime.millisecondsSinceEpoch ~/ 1000;
@@ -87,11 +102,18 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     return null;
   }
 
-  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup, required TvQuality quality, bool retryForbidden = true}) async {
+  Future<TvStream?> _resolveBkStream(
+    TvChannel channel,
+    int playbackSeconds, {
+    required bool catchup,
+    required TvQuality quality,
+    bool retryForbidden = true,
+    bool retryClock = true,
+  }) async {
     final requestStartedAt = DateTime.now();
     final defn = _defnFor(channel, quality);
     try {
-      final key = _createBkCKey(channel.cnlid, DateTime.now().millisecondsSinceEpoch ~/ 1000);
+      final key = _createBkCKey(channel.cnlid, _clockNow().millisecondsSinceEpoch ~/ 1000);
       final values = <String, String>{
         'atime': '120',
         'livepid': channel.livePidOrCnlid,
@@ -138,8 +160,26 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
       final response = await _client.get(uri, headers: const {
         'User-Agent': 'qqlive',
         'Accept': 'application/json',
+        'Accept-Encoding': 'identity',
+        'Cache-Control': 'no-cache',
+        'Connection': 'close',
         'Referer': 'https://live.cctv.cn/',
       }).timeout(const Duration(seconds: 15));
+      final clockChanged = _syncServerClock(response, 'bkliveinfo');
+      if (clockChanged && retryClock) {
+        // 时间校正会改变直播请求的时移点。回看时间是用户选择的固定节目
+        // 时间，保持不变；直播则按校正后的服务器时间重新计算 holdback，
+        // 否则第二次请求仍带着旧时间，CDN 可能继续返回 403。
+        final correctedPlaybackSeconds = catchup
+            ? playbackSeconds
+            : math.max(0, _clockNow().millisecondsSinceEpoch ~/ 1000 - _liveTimeshiftHoldbackSeconds);
+        DiagnosticsStore.record('stream_retry', {
+          'endpoint': 'bkliveinfo',
+          'reason': 'clock_offset_corrected',
+          'attempt': 2,
+        });
+        return _resolveBkStream(channel, correctedPlaybackSeconds, catchup: catchup, quality: quality, retryForbidden: false, retryClock: false);
+      }
       if (response.statusCode != 200) {
         final forbidden = response.statusCode == 401 || response.statusCode == 403;
         _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, forbidden ? 'forbidden' : 'http_error', details: {
@@ -254,7 +294,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         url: unique.first,
         candidates: unique,
         headers: const {'User-Agent': 'qqlive', 'Referer': 'https://live.cctv.cn/'},
-        expiresAt: DateTime.now().add(Duration(seconds: catchup ? 45 : 12)),
+        expiresAt: _clockNow().add(Duration(seconds: catchup ? 45 : 12)),
         playbackTime: catchup ? DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000) : null,
         catchup: catchup,
         encrypted: encryption != 0,
@@ -549,11 +589,11 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   Future<String?> _openToken(String guid) async {
     final requestStartedAt = DateTime.now();
     final cached = _sdkToken;
-    if (cached != null && _sdkTokenExpiresAt != null && DateTime.now().isBefore(_sdkTokenExpiresAt!)) {
+    if (cached != null && _sdkTokenExpiresAt != null && _clockNow().isBefore(_sdkTokenExpiresAt!)) {
       _recordHttp('open_token', 200, requestStartedAt, 'cached', details: {'cacheHit': true});
       return cached;
     }
-    final ts = DateTime.now().millisecondsSinceEpoch;
+    final ts = _clockNow().millisecondsSinceEpoch;
     final query = <String, String>{
       'yspappid': _appId,
       'guid': guid,
@@ -582,13 +622,16 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     }
     _recordHttp('open_token', response.statusCode, requestStartedAt, 'ok');
     _sdkToken = token;
-    _sdkTokenExpiresAt = DateTime.now().add(Duration(milliseconds: math.max(expire, 60000) - 5000));
+    _sdkTokenExpiresAt = _clockNow().add(Duration(milliseconds: math.max(expire, 60000) - 5000));
     return token;
   }
 
   Map<String, String> _headers(String guid, String? token, {bool json = false}) => {
         'Content-Type': json ? 'application/json;charset=UTF-8' : 'application/x-www-form-urlencoded;charset=UTF-8',
         'Accept': 'application/json',
+        'Accept-Encoding': 'identity',
+        'Cache-Control': 'no-cache',
+        'Connection': 'close',
         'Referer': _referer,
         'Cookie': 'guid=$guid; $_cookieBase',
         'Yspappid': _appId,
@@ -597,7 +640,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
       };
 
   Map<String, dynamic> _buildRequest(TvChannel channel, String guid, TvQuality quality) {
-    final timestamp = (DateTime.now().millisecondsSinceEpoch + 500) ~/ 1000;
+    final timestamp = (_clockNow().millisecondsSinceEpoch + 500) ~/ 1000;
     return {
       'adjust': 1,
       'appVer': 'V1.0.0',
@@ -626,7 +669,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
 
   String _playerTicket(String pid, String serverTimestamp, String guid) {
     const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    var state = ((DateTime.now().millisecondsSinceEpoch ~/ 1000) - 1) & 0xffffffff;
+    var state = ((_clockNow().millisecondsSinceEpoch ~/ 1000) - 1) & 0xffffffff;
     var nonce = '';
     for (var i = 0; i < 10; i++) {
       state = (state * 6364136223846793005 + 1) & 0xffffffffffffffff;
@@ -648,7 +691,34 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
 
   int _nextSequence() => ++_sequence;
 
-  String _requestId() => '999999${_randomString()}${DateTime.now().millisecondsSinceEpoch}';
+  String _requestId() => '999999${_randomString()}${_clockNow().millisecondsSinceEpoch}';
+
+  DateTime _clockNow() => DateTime.now().add(_serverClockOffset);
+
+  /// Android 4.4 电视常见系统时间漂移。央视频接口仍可能返回 HTTP 200，
+  /// 但随后生成的 CDN 播放令牌会全部 403。用响应 Date 校正一次并重新签名，
+  /// 只记录偏移量，不记录令牌或完整播放地址。
+  bool _syncServerClock(http.Response response, String endpoint) {
+    final raw = response.headers['date'];
+    if (raw == null || raw.isEmpty) return false;
+    try {
+      final server = HttpDate.parse(raw).toUtc();
+      final local = DateTime.now().toUtc();
+      final next = server.difference(local);
+      if (next.inHours.abs() > 24) return false;
+      final changed = (next - _serverClockOffset).inSeconds.abs() >= 2;
+      if (changed) {
+        _serverClockOffset = next;
+        DiagnosticsStore.record('clock_sync', {
+          'endpoint': endpoint,
+          'offsetMs': _serverClockOffset.inMilliseconds,
+        });
+      }
+      return changed;
+    } catch (_) {
+      return false;
+    }
+  }
 
   String _randomString() {
     const chars = 'ABCDEFGHIJKlMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';

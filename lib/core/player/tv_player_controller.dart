@@ -103,6 +103,13 @@ class TvPlayerController extends ChangeNotifier {
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
     if (_liveStreamEnded) return 'live_stream_ended';
+    final proxy = hlsProxy?.diagnostics;
+    final manifestStatus = (proxy?['lastManifestStatusCode'] as num?)?.toInt();
+    final manifestFailures = (proxy?['consecutiveManifestFailures'] as num?)?.toInt() ?? 0;
+    if (!videoRendered && manifestFailures > 0 && (manifestStatus == 401 || manifestStatus == 403)) return 'cdn_manifest_forbidden';
+    final mediaStatus = (proxy?['lastMediaStatusCode'] as num?)?.toInt();
+    final mediaFailures = (proxy?['consecutiveMediaFailures'] as num?)?.toInt() ?? 0;
+    if (mediaFailures > 0 && (mediaStatus == 401 || mediaStatus == 403)) return 'cdn_media_forbidden';
     if (audioVideoStalled) return 'audio_video_stalled';
     if (videoOutputStalled) return 'video_decode_stalled';
     if (state == TvPlaybackState.loading && buffering) return 'network_buffering';

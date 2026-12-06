@@ -108,6 +108,18 @@ void main() {
     store.dispose();
   });
 
+  test('同一地址解析请求合并，避免刷新与播放器恢复并发打爆令牌', () async {
+    final provider = _FakeProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    final first = store.resolveCurrent();
+    final second = store.resolveCurrent();
+    expect(identical(first, second), isTrue);
+    await Future.wait([first, second]);
+    expect(provider.streamRequests, 1);
+    store.dispose();
+  });
+
   test('本地 HLS 地址保持固定并在请求时使用最新直播清单', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final upstreamRoot = 'http://127.0.0.1:${upstream.port}/channel/';

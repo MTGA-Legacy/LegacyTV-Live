@@ -37,6 +37,9 @@ class TvStore extends ChangeNotifier {
   bool _streamNeedsRestart = false;
   bool _disposed = false;
   int _loadGeneration = 0;
+  Future<void> _resolveQueue = Future<void>.value();
+  Future<void>? _queuedResolveFuture;
+  String? _queuedResolveKey;
 
   TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
 
@@ -177,7 +180,7 @@ class TvStore extends ChangeNotifier {
     stream = null;
     _streamNeedsRestart = true;
     _notifyListeners();
-    await resolveCurrent(playbackTime: playback);
+    await resolveCurrent(playbackTime: playback, force: true);
   }
 
   void setAutoRetry(bool value) {
@@ -229,10 +232,39 @@ class TvStore extends ChangeNotifier {
     _streamNeedsRestart = true;
     error = null;
     _notifyListeners();
-    await resolveCurrent(playbackTime: playback);
+    await resolveCurrent(playbackTime: playback, force: true);
   }
 
-  Future<void> resolveCurrent({DateTime? playbackTime}) async {
+  /// 将地址解析串行化，并合并同一频道、同一清晰度、同一回看位置的并发请求。
+  /// 播放器超时、定时续期和页面操作可能同时触发解析；如果让它们并行，
+  /// 央视频的短时令牌会被快速替换，代理拿到的清单也会互相覆盖。
+  Future<void> resolveCurrent({DateTime? playbackTime, bool force = false}) {
+    if (_disposed || _backgroundPaused || current == null) return Future<void>.value();
+    final channelId = current!.id;
+    final playbackKey = playbackTime?.millisecondsSinceEpoch;
+    final requestKey = '$channelId|${quality.key}|${playbackKey ?? 'live'}';
+    final queued = _queuedResolveFuture;
+    if (!force && queued != null && _queuedResolveKey == requestKey) return queued;
+
+    final operation = _resolveQueue.then<void>(
+      (_) => _resolveCurrentNow(playbackTime: playbackTime),
+      onError: (Object error, StackTrace stack) {
+        _logger.warning('清理上一次地址解析队列错误：${error.runtimeType}');
+        return _resolveCurrentNow(playbackTime: playbackTime);
+      },
+    );
+    _queuedResolveKey = requestKey;
+    _queuedResolveFuture = operation;
+    _resolveQueue = operation.whenComplete(() {
+      if (identical(_queuedResolveFuture, operation)) {
+        _queuedResolveFuture = null;
+        _queuedResolveKey = null;
+      }
+    });
+    return operation;
+  }
+
+  Future<void> _resolveCurrentNow({DateTime? playbackTime}) async {
     if (_disposed || _backgroundPaused) return;
     final channel = current;
     if (channel == null) return;

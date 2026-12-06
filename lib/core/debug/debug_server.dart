@@ -37,7 +37,7 @@ class DebugServer {
       ..get('/', _index)
       ..get('/api/debug', (_) => _json({
             'apiVersion': 1,
-            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/deep', '/api/debug/tv'],
+            'endpoints': ['/api/status', '/api/logs.txt', '/api/debug/player', '/api/debug/player/metrics', '/api/debug/diagnosis', '/api/debug/deep', '/api/debug/deep/clear', '/api/debug/tv'],
           }))
       ..get('/api/status', (_) => _json(_status()))
       ..get('/api/debug/player', (_) => _json(_playerStatus()))
@@ -181,6 +181,8 @@ class DebugServer {
       'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
       'video_decode_stalled' => '视频输出帧率持续为零或视频位置停滞；优先检查软解负载和视频轨。',
       'audio_video_stalled' => '音频已渲染但视频位置持续不变；优先检查软解负载、视频轨和关键帧。',
+      'cdn_manifest_forbidden' => 'CDN 清单返回 401/403；地址接口可能成功，但播放令牌或请求头已失效。',
+      'cdn_media_forbidden' => 'CDN 分片或密钥返回 401/403；检查清单鉴权参数继承和令牌有效期。',
       'catchup_completed' => '回看流已到末尾，返回直播或重新选择节目。',
       'live_stream_ended' => '直播流意外结束，播放器正在重新连接；若持续出现请检查 CDN 候选和网络。',
       'player_error' => '播放器进入错误态，检查日志中的播放器错误并切换备用地址。',

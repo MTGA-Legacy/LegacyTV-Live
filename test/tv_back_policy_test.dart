@@ -16,6 +16,10 @@ void main() {
       TvBackPolicy.decide(programPanelVisible: false, channelPanelVisible: false),
       TvBackAction.exitApplication,
     );
+    expect(
+      TvBackPolicy.decide(programPanelVisible: false, channelPanelVisible: false, previousRouteAvailable: true),
+      TvBackAction.popRoute,
+    );
   });
 
   test('application exit stops refresh and player before leaving, only once', () async {

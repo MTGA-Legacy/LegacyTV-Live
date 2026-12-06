@@ -9,8 +9,9 @@ import '../tv/models.dart';
 import '../tv/tv_store.dart';
 
 /// Keeps IJK attached to one loopback playlist URL while the short-lived
-/// Yangshipin URL is refreshed in TvStore. Segment requests still go directly
-/// from IJK to the CDN; only small playlist files pass through this server.
+/// Yangshipin URL is refreshed in TvStore. Playlists, keys and media segments
+/// pass through this server so every request uses the current CDN token and
+/// the Android 4.4 player never talks to an expired URL directly.
 class LocalHlsProxy {
   final TvStore store;
   final HttpClient _client = HttpClient();
@@ -70,7 +71,14 @@ class LocalHlsProxy {
         'lastSegmentCount': lastSegmentCount,
       };
 
-  LocalHlsProxy({required this.store});
+  LocalHlsProxy({required this.store}) {
+    // Old Android networking stacks are more reliable when idle sockets are
+    // retired quickly. A small connection pool also prevents a failed CDN
+    // socket from blocking all manifest and segment requests.
+    _client.connectionTimeout = const Duration(seconds: 5);
+    _client.idleTimeout = const Duration(seconds: 8);
+    _client.maxConnectionsPerHost = 4;
+  }
 
   String? get playlistUrl => playlistUrlFor(0);
 
@@ -251,12 +259,15 @@ class LocalHlsProxy {
     }
     final startedAt = DateTime.now();
     mediaRequests++;
+    var responseStarted = false;
     try {
       final upstreamRequest = await _client.getUrl(sourceUri).timeout(const Duration(seconds: 4));
       final stream = store.stream;
       upstreamRequest.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
       upstreamRequest.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
       upstreamRequest.headers.set(HttpHeaders.acceptHeader, '*/*');
+      upstreamRequest.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      upstreamRequest.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
       final range = request.headers.value(HttpHeaders.rangeHeader);
       if (range != null && range.isNotEmpty) upstreamRequest.headers.set(HttpHeaders.rangeHeader, range);
       final upstream = await upstreamRequest.close().timeout(const Duration(seconds: 6));
@@ -287,7 +298,10 @@ class LocalHlsProxy {
       if (contentType != null) request.response.headers.contentType = contentType;
       final contentLength = upstream.contentLength;
       if (contentLength >= 0) request.response.contentLength = contentLength;
-      await upstream.pipe(request.response);
+      // A stalled CDN connection must finish the request and let the player
+      // trigger its normal recovery path instead of holding IJK forever.
+      responseStarted = true;
+      await upstream.timeout(const Duration(seconds: 12)).pipe(request.response);
     } catch (error) {
       mediaFailures++;
       consecutiveMediaFailures++;
@@ -300,8 +314,12 @@ class LocalHlsProxy {
         'success': false,
         'errorType': error.runtimeType.toString(),
       });
-      request.response.statusCode = HttpStatus.badGateway;
-      await request.response.close();
+      if (!responseStarted) request.response.statusCode = HttpStatus.badGateway;
+      try {
+        await request.response.close();
+      } catch (_) {
+        // The upstream timeout may happen after response headers were sent.
+      }
     }
   }
 
@@ -326,6 +344,8 @@ class LocalHlsProxy {
     request.headers.set(HttpHeaders.userAgentHeader, stream.headers['User-Agent'] ?? stream.headers['user-agent'] ?? 'qqlive');
     request.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
     request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
+    request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     final response = await request.close().timeout(const Duration(seconds: 3));
     final body = await response.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
       builder.add(chunk);
