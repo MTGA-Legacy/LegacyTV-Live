@@ -29,6 +29,7 @@ if (flutterVersionName == null) {
 def keystorePropertiesFile = rootProject.file('keystore.properties')
 def keystoreProperties = new Properties()
 def hasKeystore = keystorePropertiesFile.exists()
+def isPullRequestBuild = System.getenv('GITHUB_EVENT_NAME') == 'pull_request'
 if (hasKeystore) {
     keystorePropertiesFile.withReader('UTF-8') { reader ->
         keystoreProperties.load(reader)
@@ -40,7 +41,7 @@ apply from: "$flutterRoot/packages/flutter_tools/gradle/flutter.gradle"
 apply plugin: 'kotlin-android'
 
 android {
-    namespace 'com.htwmedia.htv'
+    namespace 'com.mtgalegacy.legacytv'
     compileSdk flutter.compileSdkVersion
 
     compileOptions {
@@ -57,12 +58,11 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.htwmedia.htv"
-        minSdkVersion flutter.minSdkVersion
+        applicationId "com.mtgalegacy.legacytv"
+        minSdkVersion 19
         targetSdkVersion 29
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
 //    packagingOptions {
@@ -86,9 +86,11 @@ android {
         release {
             if (hasKeystore && keystoreProperties['storeFile'] != null) {
                 signingConfig signingConfigs.release
-            } else {
-                logger.warn('未找到有效的 keystore.properties，将使用 debug 签名。')
+            } else if (isPullRequestBuild) {
+                logger.warn('Pull request 构建没有发布签名密钥，使用临时 debug 签名；该产物不上传。')
                 signingConfig signingConfigs.debug
+            } else {
+                throw new GradleException('Release 构建缺少稳定签名密钥，拒绝生成不能覆盖安装的 APK。')
             }
             minifyEnabled true
             shrinkResources true
@@ -108,12 +110,4 @@ android {
 
 flutter {
     source '../..'
-}
-
-dependencies {
-    testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.10.3'
-    testImplementation 'org.mockito:mockito-core:5.0.0'
-    androidTestImplementation 'androidx.test:runner:1.1.1'
-    androidTestImplementation 'androidx.test.espresso:espresso-core:3.1.1'
 }

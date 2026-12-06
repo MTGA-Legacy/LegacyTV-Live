@@ -2,14 +2,18 @@ name: Android build
 
 on:
   push:
-    branches: [main]
+    branches: [main, yangshipin-tv-rewrite]
   pull_request:
-    branches: [main]
+    branches: [main, yangshipin-tv-rewrite]
   workflow_dispatch:
 
 jobs:
-  test-and-build:
+  build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deep_diagnostics: [false, true]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -22,31 +26,127 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter test
-      # 分 ABI 输出：老电视安装 arm32 包时不会携带 arm64-v8a 原生库。
-      - run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+      - name: Static analysis
+        run: flutter analyze
+      - name: Unit tests
+        run: flutter test
+      - name: Configure stable release signing
+        # 同仓库 PR 也使用稳定签名，保证电视上可以覆盖安装连续测试。
+        # 外部 fork 不读取发布密钥，仍允许生成仅用于 CI 校验的临时签名包。
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          LEGACYTV_KEYSTORE_BASE64: ${{ secrets.LEGACYTV_KEYSTORE_BASE64 }}
+          LEGACYTV_KEYSTORE_PASSWORD: ${{ secrets.LEGACYTV_KEYSTORE_PASSWORD }}
+          LEGACYTV_KEY_ALIAS: ${{ secrets.LEGACYTV_KEY_ALIAS }}
+          LEGACYTV_KEY_PASSWORD: ${{ secrets.LEGACYTV_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$LEGACYTV_KEYSTORE_BASE64"
+          test -n "$LEGACYTV_KEYSTORE_PASSWORD"
+          test -n "$LEGACYTV_KEY_ALIAS"
+          test -n "$LEGACYTV_KEY_PASSWORD"
+          printf '%s' "$LEGACYTV_KEYSTORE_BASE64" | base64 --decode > android/app/legacytv-release.jks
+          cat > android/keystore.properties <<EOF
+          storeFile=legacytv-release.jks
+          storePassword=$LEGACYTV_KEYSTORE_PASSWORD
+          keyAlias=$LEGACYTV_KEY_ALIAS
+          keyPassword=$LEGACYTV_KEY_PASSWORD
+          EOF
+      - name: Build compressed Release APKs
+        env:
+          DEEP_DIAGNOSTICS: ${{ matrix.deep_diagnostics }}
+        run: |
+          # Flutter 的 split-per-abi 会给 arm32/arm64 各自追加 ABI 偏移。
+          # 为避免用户在不同 ABI 之间更新时被 Android 判定为降级，
+          # 每个 Actions run 预留 10000 个 versionCode。为避免用户在不同
+          # ABI 之间更新时被 Android 判定为降级，32/64 位 APK 由 Flutter
+          # 自动追加 ABI 偏移。深度包使用同一 run 内更高的变体偏移，
+          # 下一次 run 的普通包仍然会整体高于上一 run 的深度包。
+          BUILD_NUMBER=$((2500000 + GITHUB_RUN_NUMBER * 10000))
+          if [[ "$DEEP_DIAGNOSTICS" == "true" ]]; then
+            BUILD_SUFFIX="-deep"
+            BUILD_NUMBER=$((BUILD_NUMBER + 3000))
+          else
+            BUILD_SUFFIX=""
+          fi
+          BUILD_NAME="7.0.${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}${BUILD_SUFFIX}"
+          echo "Building versionName=${BUILD_NAME}, versionCode=${BUILD_NUMBER}"
+          echo "LEGACYTV_BUILD_NAME=${BUILD_NAME}" >> "$GITHUB_ENV"
+          echo "LEGACYTV_BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
+          flutter build apk --release --split-per-abi \
+            --target-platform android-arm,android-arm64 \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --dart-define=LEGACYTV_BUILD_NAME=${BUILD_NAME} \
+            --dart-define=LEGACYTV_BUILD_NUMBER=${BUILD_NUMBER} \
+            --dart-define=LEGACYTV_DEEP_DIAGNOSTICS=${DEEP_DIAGNOSTICS}
       - name: Rename and verify ABI APKs
         shell: bash
         run: |
           set -euo pipefail
           output_dir="build/app/outputs/flutter-apk"
-
           arm32_source="$output_dir/app-armeabi-v7a-release.apk"
           arm64_source="$output_dir/app-arm64-v8a-release.apk"
           test -f "$arm32_source"
           test -f "$arm64_source"
-          cp "$arm32_source" "$output_dir/LegacyTV-arm32.apk"
-          cp "$arm64_source" "$output_dir/LegacyTV-arm64.apk"
-
-          if unzip -l "$output_dir/LegacyTV-arm32.apk" | grep -q 'lib/arm64-v8a/'; then
+          cp "$arm32_source" "$output_dir/LegacyTV-Live-arm32.apk"
+          cp "$arm64_source" "$output_dir/LegacyTV-Live-arm64.apk"
+          if unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/arm64-v8a/'; then
             echo 'arm32 APK unexpectedly contains arm64-v8a libraries' >&2
             exit 1
           fi
-          unzip -l "$output_dir/LegacyTV-arm32.apk" | grep -q 'lib/armeabi-v7a/libijkplayer.so'
-          unzip -l "$output_dir/LegacyTV-arm64.apk" | grep -q 'lib/arm64-v8a/libijkplayer.so'
+          if unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/armeabi-v7a/'; then
+            echo 'arm64 APK unexpectedly contains armeabi-v7a libraries' >&2
+            exit 1
+          fi
+          unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/armeabi-v7a/libijkplayer.so'
+          unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/arm64-v8a/libijkplayer.so'
+      - name: Verify package identity, version and signing certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -n 1)"
+          aapt="$build_tools/aapt"
+          apksigner="$build_tools/apksigner"
+          expected_package="com.mtgalegacy.legacytv"
+          expected_certificate=""
+          base_version_code="$LEGACYTV_BUILD_NUMBER"
+          abi_version_code_32="$((base_version_code + 1000))"
+          abi_version_code_64="$((base_version_code + 2000))"
+          for apk in build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk; do
+            metadata_file="$(mktemp)"
+            certs_file="$(mktemp)"
+            "$aapt" dump badging "$apk" > "$metadata_file"
+            "$apksigner" verify --print-certs "$apk" > "$certs_file" 2>&1
+            # Android 4.4 依赖 APK v1/JAR 签名；同时保留 v2 供新系统校验。
+            signature_report="$(mktemp)"
+            "$apksigner" verify --verbose "$apk" > "$signature_report" 2>&1
+            grep -q 'Verified using v1 scheme (JAR signing): true' "$signature_report"
+            rm -f "$signature_report"
+            metadata="$(sed -n '1p' "$metadata_file")"
+            certificate="$(grep -Eo '[0-9A-Fa-f]{64}' "$certs_file" | sed -n '1p' || true)"
+            echo "$metadata"
+            [[ "$metadata" == *"name='$expected_package'"* ]] || { echo 'package name mismatch' >&2; exit 1; }
+            [[ "$metadata" == *"versionCode='$base_version_code'"* ||
+               "$metadata" == *"versionCode='$abi_version_code_32'"* ||
+               "$metadata" == *"versionCode='$abi_version_code_64'"* ]] || { echo 'versionCode mismatch' >&2; exit 1; }
+            [[ "$metadata" == *"versionName='$LEGACYTV_BUILD_NAME'"* ]] || { echo 'versionName mismatch' >&2; exit 1; }
+            test -n "$certificate" || { echo 'missing signing certificate' >&2; cat "$certs_file" >&2; exit 1; }
+            if [[ -z "$expected_certificate" ]]; then
+              expected_certificate="$certificate"
+            else
+              test "$certificate" = "$expected_certificate"
+            fi
+            rm -f "$metadata_file" "$certs_file"
+            echo "Verified $(basename "$apk"): $expected_package $LEGACYTV_BUILD_NAME ($LEGACYTV_BUILD_NUMBER), signer SHA-256 $certificate"
+          done
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
-          name: legacytv-apks
+          name: legacytv-live-apks-${{ matrix.deep_diagnostics }}
           path: |
-            build/app/outputs/flutter-apk/LegacyTV-arm32.apk
-            build/app/outputs/flutter-apk/LegacyTV-arm64.apk
+            build/app/outputs/flutter-apk/LegacyTV-Live-arm32.apk
+            build/app/outputs/flutter-apk/LegacyTV-Live-arm64.apk
+      - name: Remove signing material
+        if: ${{ always() }}
+        run: python3 -c "from pathlib import Path; [Path(p).unlink(missing_ok=True) for p in ('android/app/legacytv-release.jks', 'android/keystore.properties')]"

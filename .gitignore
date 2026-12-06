@@ -1,12 +1,3 @@
-# ===== 红线：禁止提交任何源数据 =====
-# 源由服务端下发、或由用户自行配置，仓库里不存任何直播源地址 / 频道清单 / 鉴权参数。
-# 详见 CONTRIBUTING.md「红线」一节。
-# 警告：下面的规则一律不能缩进！Git 只忽略行尾空白，带前导空格的规则会整条静默失效。
-assets/json/iptvsource.json
-# 测试夹具里含真实源 URL，别用 git add -A 一把梭
-test/fixtures/*.m3u
-test/fixtures/*.txt
-
 # ===== 签名密钥 / 本机配置 =====
 # release.keystore 是发布签名库，keystore.properties 里是明文密钥口令，
 # 泄露等于把签名权交出去 —— 别人可以用同一把钥匙签名伪造 APK 覆盖安装。

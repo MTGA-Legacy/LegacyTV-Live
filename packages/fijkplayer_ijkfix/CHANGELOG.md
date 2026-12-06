@@ -1,6 +1,4 @@
-## 0.0.11
+## LegacyTV Live
 
-适配flutter stable 3.10.6
-
-
-* TODO: Describe initial release.
+- 保留 Android IJK/FFmpeg 播放桥接和 API19 原生库。
+- 电视界面由 LegacyTV Live 主页面统一实现。
