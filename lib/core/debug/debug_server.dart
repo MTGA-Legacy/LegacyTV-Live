@@ -114,6 +114,8 @@ class DebugServer {
         'quality': store.quality == TvQuality.high ? 'high' : 'standard',
         'targetResolution': store.quality == TvQuality.high ? '1920x1080' : '1280x720',
         'autoRetry': store.autoRetry,
+        'maxBufferBytes': player.maxBufferBytes,
+        'codecTuning': player.codecTuning,
         'providerTitle': store.provider.title,
         'deepDiagnostics': deepDiagnosticsEnabled,
         'debugServerRunning': _server != null,

@@ -55,6 +55,8 @@ class TvPlayerController extends ChangeNotifier {
   int? videoDecoder;
   int? seekLoadDurationMs;
   bool _videoMetricsSupported = false;
+  int maxBufferBytes = 8 * 1024 * 1024;
+  String codecTuning = 'skip_loop_filter=nonref';
   int _lastProxyMediaFailures = 0;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
@@ -383,7 +385,7 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _prepareCandidate(TvStream stream, int generation) async {
     if (generation != _generation || _disposed || _backgroundPaused) return;
     if (player.state != FijkState.idle) await player.reset();
-    await _applyOptions();
+    await _applyOptions(quality: stream.quality);
     final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
     currentUrl = _candidateAt(stream, _candidateIndex);
     await player.setOption(FijkOption.formatCategory, 'referer', referer);
@@ -466,7 +468,13 @@ class TvPlayerController extends ChangeNotifier {
     _refreshRecoveryInFlight = false;
   }
 
-  Future<void> _applyOptions() async {
+  Future<void> _applyOptions({TvQuality quality = TvQuality.high}) async {
+    // 1080p 是默认目标。给高质量档位留出更大的输入缓冲，避免单个
+    // 1080p HLS 分片较大时因为 4 MiB 上限频繁进入缓冲；720p 仍保持较小
+    // 的内存占用。skip_loop_filter=nonref 只跳过非参考帧的环路滤波，
+    // 保留 1080p 分辨率，同时降低 Android 4.4 软件解码的 CPU 压力。
+    maxBufferBytes = quality == TvQuality.high ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+    codecTuning = 'skip_loop_filter=nonref';
     final options = FijkOption()
       ..setHostOption('request-screen-on', 1)
       // 央视频媒体清单已经由本地代理拍平；降低探测窗口可以避免老电视
@@ -478,13 +486,14 @@ class TvPlayerController extends ChangeNotifier {
       ..setFormatOption('reconnect', 1)
       // infbuf=1 会让输入缓存无限增长；在 API19 电视上会表现为先能播，
       // 几十秒后音视频一起停住。使用有限缓存配合轻度丢帧，避免内存堆积。
-      ..setFormatOption('max-buffer-size', 4 * 1024 * 1024)
+      ..setFormatOption('max-buffer-size', maxBufferBytes)
       // 直播流的首个关键帧可能晚于首个音频包。打开 IJK 缓冲，避免软件
       // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
       ..setPlayerOption('packet-buffering', 1)
       ..setPlayerOption('infbuf', 0)
       // 轻度丢帧只用于追赶直播延迟，避免高丢帧导致画面出现块状损坏。
       ..setPlayerOption('framedrop', 1)
+      ..setCodecOption('skip_loop_filter', 'nonref')
       ..setPlayerOption('mediacodec', 0)
       ..setPlayerOption('start-on-prepared', 1);
     try {
