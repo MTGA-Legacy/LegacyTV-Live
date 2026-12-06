@@ -52,6 +52,7 @@ class LocalHlsProxy {
   int manifestCacheHits = 0;
   DateTime? lastManifestCacheAt;
   String? _lastManifestCandidate;
+  String? _lastManifestStreamKey;
   String? _lastManifestText;
   String? lastManifestErrorType;
   String? lastManifestErrorStage;
@@ -152,6 +153,7 @@ class LocalHlsProxy {
     }
 
     final allCandidates = stream.candidates.isEmpty ? <String>[stream.url] : stream.candidates;
+    final streamKey = '${stream.url}|${stream.quality.key}|${allCandidates.join("\u001f")}';
     final requestedIndex = int.tryParse(request.uri.queryParameters['candidate'] ?? '0') ?? 0;
     final startIndex = requestedIndex.clamp(0, allCandidates.length - 1).toInt();
     lastCandidateIndex = startIndex;
@@ -229,6 +231,7 @@ class LocalHlsProxy {
         await request.response.close();
         manifestValid = true;
         _lastManifestCandidate = candidate;
+        _lastManifestStreamKey = streamKey;
         _lastManifestText = rewritten;
         lastManifestCacheAt = DateTime.now();
         _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, true);
@@ -261,7 +264,7 @@ class LocalHlsProxy {
     // 播放列表刷新仍会回到上游，令牌恢复后自动切换到新清单。
     final cachedAt = lastManifestCacheAt;
     final currentCandidate = allCandidates.isEmpty ? null : allCandidates[startIndex];
-    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
+    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && streamKey == _lastManifestStreamKey && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
       manifestCacheHits++;
       request.response
         ..statusCode = HttpStatus.ok
