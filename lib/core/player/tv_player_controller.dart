@@ -641,7 +641,18 @@ class TvPlayerController extends ChangeNotifier {
     _generation++;
     _watchdog?.cancel();
     _metricsTimer?.cancel();
-    return _backgroundPauseFuture = _stopForBackground();
+    // 页面在生命周期回调前可能已经排入 stream reset。后台停止也必须
+    // 使用同一条原生操作队列，避免 reset/prepare 与 stop 并发触发 API19
+    // IJK 的 native 状态竞态。
+    final operation = _queue.then<void>(
+      (_) => _stopForBackground(),
+      onError: (Object error, StackTrace stack) {
+        _logger.warning('清理播放队列错误，继续后台停止：${error.runtimeType}');
+        return _stopForBackground();
+      },
+    );
+    _queue = operation;
+    return _backgroundPauseFuture = operation;
   }
 
   Future<void> _stopForBackground() async {
