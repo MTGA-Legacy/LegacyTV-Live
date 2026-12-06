@@ -131,12 +131,12 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   @override
-  Widget build(BuildContext context) => WillPopScope(
-        // Android 4.4 遥控器的系统 Back 有时不会进入 PopScope 的新回调，
-        // 这里保留旧版 WillPopScope，确保设置页只返回电视页这一层。
-        onWillPop: () async {
-          if (Navigator.of(context).canPop()) Navigator.of(context).pop();
-          return false;
+  Widget build(BuildContext context) => PopScope(
+        // 系统 Back 由 PopScope 统一拦截，遥控器按键仍由 _onRawKey 处理。
+        // 两条路径都只返回电视页这一层，不会穿透到根页面退出应用。
+        canPop: false,
+        onPopInvoked: (didPop) {
+          if (!didPop && Navigator.of(context).canPop()) Navigator.of(context).pop();
         },
         child: Scaffold(
         backgroundColor: const Color(0xff101010),
