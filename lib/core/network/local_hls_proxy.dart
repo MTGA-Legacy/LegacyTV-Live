@@ -13,6 +13,10 @@ import '../tv/tv_store.dart';
 /// pass through this server so every request uses the current CDN token and
 /// the Android 4.4 player never talks to an expired URL directly.
 class LocalHlsProxy {
+  static const _manifestRequestTimeout = Duration(seconds: 4);
+  static const _mediaConnectTimeout = Duration(seconds: 4);
+  static const _mediaHeadersTimeout = Duration(seconds: 6);
+  static const _mediaBodyTimeout = Duration(seconds: 12);
   final TvStore store;
   final HttpClient _client = HttpClient();
   final _logger = LoggerStore.create('HLS代理');
@@ -49,6 +53,8 @@ class LocalHlsProxy {
   DateTime? lastManifestCacheAt;
   String? _lastManifestCandidate;
   String? _lastManifestText;
+  String? lastManifestErrorType;
+  String? lastManifestErrorStage;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -79,6 +85,8 @@ class LocalHlsProxy {
         'lastSegmentCount': lastSegmentCount,
         'manifestCacheHits': manifestCacheHits,
         'lastManifestCacheAt': lastManifestCacheAt?.toIso8601String(),
+        'lastManifestErrorType': lastManifestErrorType,
+        'lastManifestErrorStage': lastManifestErrorStage,
       };
 
   LocalHlsProxy({required this.store}) {
@@ -87,7 +95,9 @@ class LocalHlsProxy {
     // socket from blocking all manifest and segment requests.
     _client.connectionTimeout = const Duration(seconds: 5);
     _client.idleTimeout = const Duration(seconds: 8);
-    _client.maxConnectionsPerHost = 4;
+    // 播放器会并行拉取清单、视频分片和密钥；4 个连接时清单可能排在
+    // 高码率分片之后，表现为画面停在上一段。6 个连接仍保持较小内存占用。
+    _client.maxConnectionsPerHost = 6;
   }
 
   String? get playlistUrl => playlistUrlFor(0);
@@ -157,8 +167,12 @@ class LocalHlsProxy {
       lastCandidateIndex = candidateIndex;
       lastCandidateHost = Uri.tryParse(candidate)?.host;
       try {
-        // 单个 CDN 节点不能占满短令牌窗口；3 秒无响应就切备用入口。
-        var fetched = await _fetchManifest(Uri.parse(candidate), stream);
+        // 单个 CDN 节点不能占满短令牌窗口；总计时到期就切备用入口。
+        // 清单请求必须有总截止时间。旧实现把连接、响应头和正文分别
+        // 计时，坏节点一次就可能阻塞约 9 秒，电视看起来像“卡在上一台”。
+        var fetched = await _fetchManifest(Uri.parse(candidate), stream).timeout(_manifestRequestTimeout);
+        lastManifestErrorType = null;
+        lastManifestErrorStage = null;
         lastStatusCode = fetched.statusCode;
         if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
           _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
@@ -235,8 +249,10 @@ class LocalHlsProxy {
         });
         return;
       } catch (error) {
+        lastManifestErrorType = error.runtimeType.toString();
+        lastManifestErrorStage = error is TimeoutException ? 'manifest_total_timeout' : 'manifest_request';
         _recordCandidate(candidateIndex, lastStatusCode, candidateStartedAt, false, error: error.runtimeType.toString());
-        _logger.warning('拉取 HLS 播放列表失败（${error.runtimeType}）');
+        _logger.warning('拉取 HLS 播放列表失败（${error.runtimeType}，${lastManifestErrorStage!}）');
       }
     }
 
@@ -245,7 +261,7 @@ class LocalHlsProxy {
     // 播放列表刷新仍会回到上游，令牌恢复后自动切换到新清单。
     final cachedAt = lastManifestCacheAt;
     final currentCandidate = allCandidates.isEmpty ? null : allCandidates[startIndex];
-    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
+    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 2)) {
       manifestCacheHits++;
       request.response
         ..statusCode = HttpStatus.ok
@@ -300,7 +316,7 @@ class LocalHlsProxy {
     mediaRequests++;
     var responseStarted = false;
     try {
-      final upstreamRequest = await _client.getUrl(sourceUri).timeout(const Duration(seconds: 4));
+      final upstreamRequest = await _client.getUrl(sourceUri).timeout(_mediaConnectTimeout);
       final stream = store.stream;
       upstreamRequest.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
       upstreamRequest.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
@@ -309,7 +325,7 @@ class LocalHlsProxy {
       upstreamRequest.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
       final range = request.headers.value(HttpHeaders.rangeHeader);
       if (range != null && range.isNotEmpty) upstreamRequest.headers.set(HttpHeaders.rangeHeader, range);
-      final upstream = await upstreamRequest.close().timeout(const Duration(seconds: 6));
+      final upstream = await upstreamRequest.close().timeout(_mediaHeadersTimeout);
       final status = upstream.statusCode;
       DiagnosticsStore.record('hls_segment', {
         'host': sourceUri.host,
@@ -340,7 +356,7 @@ class LocalHlsProxy {
       // A stalled CDN connection must finish the request and let the player
       // trigger its normal recovery path instead of holding IJK forever.
       responseStarted = true;
-      await upstream.timeout(const Duration(seconds: 12)).pipe(request.response);
+      await upstream.timeout(_mediaBodyTimeout).pipe(request.response);
     } catch (error) {
       mediaFailures++;
       consecutiveMediaFailures++;

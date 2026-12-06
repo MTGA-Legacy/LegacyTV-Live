@@ -258,9 +258,13 @@ class TvStore extends ChangeNotifier {
     final playback = isCatchup ? playbackTime : null;
     _refreshTimer?.cancel();
     _resolveGeneration++;
-    stream = null;
+    // 恢复卡顿时保留当前地址，避免刷新请求失败把电视画面立刻清黑。
+    // 页面会先重启当前地址保持画面，解析成功后代理自动使用新令牌；
+    // 若当前没有地址，则等解析结果回来再启动播放器。
     _streamNeedsRestart = true;
+    _lastResolveResult = 'retry_pending';
     error = null;
+    resolving = true;
     _notifyListeners();
     await resolveCurrent(playbackTime: playback, force: true);
   }
@@ -323,14 +327,33 @@ class TvStore extends ChangeNotifier {
     final resolveStartedAt = DateTime.now();
     resolving = true;
     error = null;
+    // 短时直播令牌在应用刚启动或切回前台时通常仍有效。先交给播放器
+    // 使用最近成功地址，再在后台解析新令牌；这样网络握手不会阻塞首帧。
+    // 回看地址与直播不同，不能跨时间点复用。
+    if (stream == null && playbackTime == null) {
+      final cached = _recentStream(channel);
+      if (cached != null) {
+        final cachedPayload = TvPreferences.recentRequest(provider.id, channel.id);
+        final savedAt = DateTime.tryParse('${cachedPayload?['savedAt'] ?? ''}');
+        stream = cached;
+        _streamNeedsRestart = true;
+        _lastResolveResult = 'cached_pending';
+        DiagnosticsStore.record('resolve_cache', {
+          'channel': channel.name,
+          'quality': expectedQuality.key,
+          'ageMs': savedAt == null ? null : DateTime.now().difference(savedAt).inMilliseconds,
+        });
+      }
+    }
     _notifyListeners();
     try {
       final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: expectedQuality);
       if (generation != _resolveGeneration || current != channel) return;
       if (nextStream != null && nextStream.url.isNotEmpty) {
         final hadStream = stream != null && stream!.url.isNotEmpty;
+        final needsNewPlayer = !hadStream || nextStream.catchup || stream?.catchup == true;
         stream = nextStream;
-        if (!hadStream) _streamNeedsRestart = true;
+        if (needsNewPlayer) _streamNeedsRestart = true;
         error = null;
         _lastResolveResult = 'ok';
         _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
@@ -367,6 +390,7 @@ class TvStore extends ChangeNotifier {
       } else {
         // 直播地址是短时令牌，刷新偶发失败时保留旧地址，避免界面瞬间变成
         // “无法获取地址”，也避免把正在播放的画面主动清掉。
+        _streamNeedsRestart = false;
         _logger.warning('${channel.name} 地址刷新失败，保留当前播放地址');
         _lastResolveResult = 'kept_previous';
         _lastResolveError = 'provider_returned_empty_previous_retained';
@@ -402,6 +426,7 @@ class TvStore extends ChangeNotifier {
           error = '直播地址获取失败';
         }
       } else {
+        _streamNeedsRestart = false;
         _logger.warning('${channel.name} 地址刷新异常，继续使用当前播放地址：$e');
       }
       _logger.error('${channel.name} 解析失败', e, st);

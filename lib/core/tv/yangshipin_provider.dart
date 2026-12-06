@@ -50,6 +50,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   // 进入频道都完整等待一轮 8~10 秒的串行回退。
   static const _streamRequestTimeout = Duration(seconds: 6);
   static const _legacyRequestTimeout = Duration(seconds: 6);
+  static const _legacyFallbackTimeout = Duration(seconds: 8);
   static const _legacyFallbackDelay = Duration(milliseconds: 1200);
   // Android 端直接请求 playbacktime=0 会命中实时 CDN 的 403 策略。
   // 直播使用一个很短的时移窗口，既能保持接近实时，也能拿到可播放的 HLS 清单。
@@ -76,7 +77,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 5)
       ..idleTimeout = const Duration(seconds: 8)
-      ..maxConnectionsPerHost = 4
+      ..maxConnectionsPerHost = 6
       ..userAgent = 'LegacyTV-Live/7 (Android TV; Android 4.4)';
     return http_io.IOClient(client);
   }
@@ -102,7 +103,13 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     final playbackSeconds = playbackTime == null
         ? math.max(0, nowSeconds - _liveTimeshiftHoldbackSeconds)
         : playbackTime.millisecondsSinceEpoch ~/ 1000;
-    final bk = _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
+    final bk = _resolveBkStream(
+      channel,
+      playbackSeconds,
+      catchup: playbackTime != null,
+      quality: quality,
+      deadline: DateTime.now().add(_streamRequestTimeout),
+    );
     // 回看只使用 bkliveinfo，避免旧接口把固定的回看时间误当成直播。
     if (playbackTime != null) return bk;
     return _resolveLiveWithDelayedFallback(channel, quality, bk);
@@ -130,7 +137,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
 
     void startFallback() {
       if (fallback != null || result.isCompleted) return;
-      fallback = _resolveLegacyStream(channel, quality: quality);
+      fallback = _resolveLegacyStream(channel, quality: quality).timeout(_legacyFallbackTimeout);
       fallback!.then(
         (stream) {
           fallbackDone = true;
@@ -176,7 +183,14 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     required TvQuality quality,
     bool retryForbidden = true,
     bool retryClock = true,
+    DateTime? deadline,
   }) async {
+    final requestDeadline = deadline ?? DateTime.now().add(_streamRequestTimeout);
+    final remaining = requestDeadline.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      _recordHttp('bkliveinfo', null, DateTime.now(), 'timeout', details: {'quality': quality.key, 'defn': _defnFor(channel, quality), 'stage': 'deadline'});
+      return null;
+    }
     final requestStartedAt = DateTime.now();
     final defn = _defnFor(channel, quality);
     try {
@@ -233,7 +247,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         // HttpClient 自身仍有 idleTimeout，失效连接会自动回收。
         'Connection': 'keep-alive',
         'Referer': 'https://live.cctv.cn/',
-      }).timeout(_streamRequestTimeout);
+      }).timeout(remaining < _streamRequestTimeout ? remaining : _streamRequestTimeout);
       final clockChanged = _syncServerClock(response, 'bkliveinfo');
       if (clockChanged && retryClock) {
         // 时间校正会改变直播请求的时移点。回看时间是用户选择的固定节目
@@ -247,7 +261,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
           'reason': 'clock_offset_corrected',
           'attempt': 2,
         });
-        return _resolveBkStream(channel, correctedPlaybackSeconds, catchup: catchup, quality: quality, retryForbidden: false, retryClock: false);
+        return _resolveBkStream(channel, correctedPlaybackSeconds, catchup: catchup, quality: quality, retryForbidden: false, retryClock: false, deadline: requestDeadline);
       }
       if (response.statusCode != 200) {
         final forbidden = response.statusCode == 401 || response.statusCode == 403;
@@ -263,7 +277,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
             'reason': 'http_${response.statusCode}',
             'attempt': 2,
           });
-          return _resolveBkStream(channel, playbackSeconds, catchup: catchup, quality: quality, retryForbidden: false);
+          return _resolveBkStream(channel, playbackSeconds, catchup: catchup, quality: quality, retryForbidden: false, deadline: requestDeadline);
         }
         return null;
       }
@@ -700,7 +714,9 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         'Accept': 'application/json',
         'Accept-Encoding': 'identity',
         'Cache-Control': 'no-cache',
-        'Connection': 'close',
+        // auth -> open_token -> get_live_info 会连续请求；关闭连接会让
+        // Android 4.4 每次重新做 TLS 握手，首次进入常见 6~8 秒等待。
+        'Connection': 'keep-alive',
         'Referer': _referer,
         'Cookie': 'guid=$guid; $_cookieBase',
         'Yspappid': _appId,

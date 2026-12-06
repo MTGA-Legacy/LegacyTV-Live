@@ -74,7 +74,11 @@ class _TvPageState extends State<TvPage> {
       // 上一个频道的画面和声音。
       unawaited(player.resetForStreamChange());
     }
-    if (stream != null && !store.resolving) {
+    final canStartPendingStream = stream != null &&
+        store.resolving &&
+        store.streamNeedsRestart &&
+        (store.lastResolveResult == 'cached_pending' || store.lastResolveResult == 'retry_pending');
+    if (stream != null && (!store.resolving || canStartPendingStream)) {
       // 直播令牌会周期性刷新，但刷新地址不等于切台。只在 Store 明确要求
       // 重建（切台、清晰度、回看、恢复前台）时重新初始化 IJK。
       final shouldRestart = store.streamNeedsRestart || channelChanged || store.replayAfterResume || player.state == TvPlaybackState.error;
@@ -157,7 +161,8 @@ class _TvPageState extends State<TvPage> {
     if (!_panelVisible || !_panelScrollController.hasClients || store.channels.isEmpty) return;
     final itemHeight = 62.0;
     final viewport = _panelScrollController.position.viewportDimension;
-    final target = (_panelIndex * itemHeight) - (viewport - itemHeight) / 2;
+    final entryIndex = _channelEntries.indexWhere((entry) => entry.channelIndex == _panelIndex);
+    final target = ((entryIndex < 0 ? 0 : entryIndex) * itemHeight) - (viewport - itemHeight) / 2;
     final max = _panelScrollController.position.maxScrollExtent;
     _panelScrollController.animateTo(target.clamp(0.0, max), duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
   }
@@ -455,7 +460,23 @@ class _TvPageState extends State<TvPage> {
     return entries;
   }
 
+  List<_ChannelEntry> get _channelEntries {
+    final entries = <_ChannelEntry>[];
+    String? lastGroup;
+    for (var index = 0; index < store.channels.length; index++) {
+      final channel = store.channels[index];
+      final group = channel.group.trim();
+      if (group.isNotEmpty && group != lastGroup) {
+        entries.add(_ChannelEntry.header(group));
+        lastGroup = group;
+      }
+      entries.add(_ChannelEntry.channel(channel, index));
+    }
+    return entries;
+  }
+
   Widget _buildChannelPanel() {
+    final entries = _channelEntries;
     return AnimatedPositioned(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOut,
@@ -472,10 +493,17 @@ class _TvPageState extends State<TvPage> {
               child: ListView.builder(
                 controller: _panelScrollController,
                 itemExtent: 62,
-                itemCount: store.channels.length,
+                itemCount: entries.length,
                 itemBuilder: (context, index) {
-                  final channel = store.channels[index];
-                  final selected = index == _panelIndex;
+                  final entry = entries[index];
+                  if (entry.channel == null) {
+                    return Padding(
+                      padding: const EdgeInsets.only(left: 28, top: 18),
+                      child: Text(entry.group!, style: const TextStyle(color: Colors.lightBlueAccent, fontSize: 16, fontWeight: FontWeight.w600)),
+                    );
+                  }
+                  final channel = entry.channel!;
+                  final selected = entry.channelIndex == _panelIndex;
                   final playing = channel.id == store.current?.id;
                   return AnimatedContainer(
                     duration: const Duration(milliseconds: 120),
@@ -488,7 +516,7 @@ class _TvPageState extends State<TvPage> {
                       title: Text(channel.name, style: TextStyle(color: selected ? Colors.black : Colors.white, fontSize: 20, fontWeight: playing ? FontWeight.w600 : FontWeight.normal)),
                       trailing: playing ? Icon(Icons.play_arrow_rounded, color: selected ? Colors.black : Colors.lightBlueAccent) : null,
                       onTap: () {
-                        setState(() => _panelIndex = index);
+                        setState(() => _panelIndex = entry.channelIndex!);
                         _selectPanelChannel();
                       },
                     ),
@@ -568,4 +596,16 @@ class _ProgramEntry {
   final int depth;
 
   const _ProgramEntry(this.program, this.depth);
+}
+
+class _ChannelEntry {
+  final String? group;
+  final TvChannel? channel;
+  final int? channelIndex;
+
+  const _ChannelEntry.header(this.group)
+      : channel = null,
+        channelIndex = null;
+
+  const _ChannelEntry.channel(this.channel, this.channelIndex) : group = null;
 }
