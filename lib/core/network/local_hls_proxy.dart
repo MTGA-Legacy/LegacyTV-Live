@@ -54,6 +54,11 @@ class LocalHlsProxy {
 
   String? playlistUrlFor(int candidateIndex) => _server == null ? null : 'http://127.0.0.1:${_server!.port}/live.m3u8?candidate=$candidateIndex';
 
+  String _localMediaUrl(Uri source) {
+    final encoded = base64Url.encode(utf8.encode(source.toString())).replaceAll('=', '');
+    return 'http://127.0.0.1:${_server!.port}/hls?url=$encoded';
+  }
+
   Future<void> start() {
     if (_server != null) return Future<void>.value();
     return _startFuture ??= _start().whenComplete(() => _startFuture = null);
@@ -77,9 +82,14 @@ class LocalHlsProxy {
   }
 
   Future<void> _handle(HttpRequest request) async {
-    if (request.method != 'GET' || request.uri.path != '/live.m3u8') {
+    if (request.method != 'GET' || (request.uri.path != '/live.m3u8' && request.uri.path != '/hls')) {
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
+      return;
+    }
+
+    if (request.uri.path == '/hls') {
+      await _handleMedia(request);
       return;
     }
 
@@ -142,10 +152,10 @@ class LocalHlsProxy {
           if (trimmed.isEmpty) return trimmed;
           final withAttributes = trimmed.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (match) {
             final uri = _resolvePlaylistUri(sourceUri, match.group(1)!);
-            return 'URI="$uri"';
+            return 'URI="${_localMediaUrl(uri)}"';
           });
           if (withAttributes.startsWith('#')) return withAttributes;
-          return _resolvePlaylistUri(sourceUri, withAttributes).toString();
+          return _localMediaUrl(_resolvePlaylistUri(sourceUri, withAttributes));
         }).join('\n');
 
         request.response
@@ -182,6 +192,74 @@ class LocalHlsProxy {
       'referenceCount': 0,
       'keyMethods': encryptionMethods.toList(growable: false),
     });
+  }
+
+  Future<void> _handleMedia(HttpRequest request) async {
+    final encoded = request.uri.queryParameters['url'];
+    if (encoded == null || encoded.isEmpty) {
+      request.response.statusCode = HttpStatus.badRequest;
+      await request.response.close();
+      return;
+    }
+    Uri? source;
+    try {
+      var value = encoded;
+      value += '=' * ((4 - value.length % 4) % 4);
+      source = Uri.parse(utf8.decode(base64Url.decode(value)));
+    } catch (_) {
+      request.response.statusCode = HttpStatus.badRequest;
+      await request.response.close();
+      return;
+    }
+    final sourceUri = source;
+    if (sourceUri == null || (sourceUri.scheme != 'http' && sourceUri.scheme != 'https')) {
+      request.response.statusCode = HttpStatus.badRequest;
+      await request.response.close();
+      return;
+    }
+    final startedAt = DateTime.now();
+    try {
+      final upstreamRequest = await _client.getUrl(sourceUri).timeout(const Duration(seconds: 4));
+      final stream = store.stream;
+      upstreamRequest.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
+      upstreamRequest.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
+      upstreamRequest.headers.set(HttpHeaders.acceptHeader, '*/*');
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      if (range != null && range.isNotEmpty) upstreamRequest.headers.set(HttpHeaders.rangeHeader, range);
+      final upstream = await upstreamRequest.close().timeout(const Duration(seconds: 6));
+      final status = upstream.statusCode;
+      DiagnosticsStore.record('hls_segment', {
+        'host': sourceUri.host,
+        'statusCode': status,
+        'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
+        'success': status >= 200 && status < 300,
+      });
+      if (status < 200 || status >= 300) {
+        await upstream.drain<void>();
+        request.response.statusCode = status;
+        await request.response.close();
+        return;
+      }
+      request.response
+        ..statusCode = status
+        ..headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate')
+        ..headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
+      final contentType = upstream.headers.contentType;
+      if (contentType != null) request.response.headers.contentType = contentType;
+      final contentLength = upstream.contentLength;
+      if (contentLength >= 0) request.response.contentLength = contentLength;
+      await upstream.pipe(request.response);
+    } catch (error) {
+      DiagnosticsStore.record('hls_segment', {
+        'host': sourceUri.host,
+        'statusCode': null,
+        'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
+        'success': false,
+        'errorType': error.runtimeType.toString(),
+      });
+      request.response.statusCode = HttpStatus.badGateway;
+      await request.response.close();
+    }
   }
 
   void _recordCandidate(int index, int statusCode, DateTime startedAt, bool success, {String? error}) {

@@ -66,6 +66,8 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _queue = Future<void>.value();
   Future<void>? _disposeFuture;
   Future<void>? _backgroundPauseFuture;
+  Future<void>? _streamResetFuture;
+  DateTime? _lastRefreshRecoveryAt;
 
   String get decoderMode => 'software';
   bool get hardwareDecodeEnabled => false;
@@ -259,6 +261,52 @@ class TvPlayerController extends ChangeNotifier {
     return _queue;
   }
 
+  /// 切台、切清晰度或进入回看时，Store 会先清空 stream 再请求新地址。
+  /// 这段窗口不能继续显示旧的 Surface，也不能让旧的 prepare 任务继续
+  /// 往音频轨道写数据；把 reset 排进同一个原生操作队列，保证下一次 play
+  /// 一定发生在旧实例清理之后。
+  Future<void> resetForStreamChange() {
+    if (_disposed) return Future<void>.value();
+    final pending = _streamResetFuture;
+    if (pending != null) return pending;
+    ++_generation;
+    _watchdog?.cancel();
+    _activeStream = null;
+    _fallbackInFlight = false;
+    _refreshRecoveryInFlight = false;
+    _stallRecoveryInFlight = false;
+    _lastRefreshRecoveryAt = null;
+    currentUrl = '';
+    errorMessage = null;
+    rendered = false;
+    resolution = Size.zero;
+    aspectRatio = null;
+    state = TvPlaybackState.loading;
+    DiagnosticsStore.record('stream_change_reset', {});
+    notifyListeners();
+    Future<void> reset() async {
+      if (_disposed) return;
+      try {
+        if (player.state != FijkState.idle && player.state != FijkState.end) {
+          await player.reset();
+        }
+      } catch (error, stack) {
+        _logger.warning('切换播放源时重置播放器失败：${error.runtimeType}');
+        _logger.debug(stack);
+      }
+      if (!_disposed) notifyListeners();
+    }
+    final operation = _queue.then<void>((_) => reset(), onError: (Object error, StackTrace stack) {
+      _logger.warning('清理上一次播放队列错误：${error.runtimeType}');
+      return reset();
+    });
+    _queue = operation;
+    _streamResetFuture = operation.whenComplete(() {
+      _streamResetFuture = null;
+    });
+    return _streamResetFuture!;
+  }
+
   Future<void> _playQueued(TvStream stream, int generation) async {
     if (_disposed || generation != _generation) return;
     state = TvPlaybackState.loading;
@@ -336,6 +384,17 @@ class TvPlayerController extends ChangeNotifier {
     final stream = _activeStream;
     if (!autoRetry || stream == null || _candidateIndex + 1 >= stream.candidates.length) {
       if (autoRetry && refreshStream != null && !_refreshRecoveryInFlight) {
+        final now = DateTime.now();
+        final lastRefresh = _lastRefreshRecoveryAt;
+        if (lastRefresh != null && now.difference(lastRefresh) < const Duration(seconds: 6)) {
+          DiagnosticsStore.record('playback_retry_suppressed', {
+            'reason': message,
+            'cooldownMs': 6000 - now.difference(lastRefresh).inMilliseconds,
+          });
+          if (state != TvPlaybackState.error) _setError('直播流暂时不可用，等待地址冷却', error, stack);
+          return;
+        }
+        _lastRefreshRecoveryAt = now;
         _refreshRecoveryInFlight = true;
         _watchdog?.cancel();
         state = TvPlaybackState.loading;
@@ -426,6 +485,9 @@ class TvPlayerController extends ChangeNotifier {
     }
     if (value.videoRenderStart && !rendered) {
       rendered = true;
+      // 只有真正拿到首帧才结束错误恢复冷却；失败的重试不能通过重新
+      // prepare 把冷却时间清零，否则 CDN 403 会再次形成请求风暴。
+      _lastRefreshRecoveryAt = null;
       _liveStreamEnded = false;
       final requestedAt = _playRequestedAt;
       firstVideoFrameDelayMs = requestedAt == null ? null : DateTime.now().difference(requestedAt).inMilliseconds;

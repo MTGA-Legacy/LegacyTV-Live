@@ -141,16 +141,21 @@ void main() {
     }
 
     final first = await readPlaylist();
-    expect(first, contains('${upstreamRoot}first.ts?token=first.m3u8'));
+    expect(first, contains('/hls?url='));
+    final firstMediaUrl = RegExp(r'http://127\.0\.0\.1:\d+/hls\?url=[^\s]+').firstMatch(first)!.group(0)!;
+    final firstMediaRequest = await client.getUrl(Uri.parse(firstMediaUrl));
+    final firstMediaResponse = await firstMediaRequest.close();
+    expect(firstMediaResponse.statusCode, HttpStatus.ok);
+    expect(await firstMediaResponse.transform(utf8.decoder).join(), contains('#EXTM3U'));
 
     store.stream = TvStream(url: '${upstreamRoot}query.m3u8?auth=one', source: 'bkliveinfo');
     final inheritedQuery = await readPlaylist();
-    expect(inheritedQuery, contains('${upstreamRoot}query.ts?auth=one'));
+    expect(inheritedQuery, contains('/hls?url='));
 
     store.stream = TvStream(url: '${upstreamRoot}second.m3u8?auth=two', source: 'bkliveinfo');
     final second = await readPlaylist();
     expect(proxy.playlistUrl, fixedPlaylistUrl);
-    expect(second, contains('${upstreamRoot}second.ts?token=second.m3u8'));
+    expect(second, contains('/hls?url='));
   });
 
   test('备用候选锁定并按清晰度选择 master 清单档位', () async {

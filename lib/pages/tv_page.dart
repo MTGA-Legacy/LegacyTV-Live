@@ -66,6 +66,11 @@ class _TvPageState extends State<TvPage> {
         if (mounted) setState(() => _showInfo = false);
       });
     }
+    if (stream == null && store.streamNeedsRestart) {
+      // 地址请求期间立即清理旧的 IJK 实例，避免新地址尚未首帧时仍显示
+      // 上一个频道的画面和声音。
+      unawaited(player.resetForStreamChange());
+    }
     if (stream != null && !store.resolving) {
       // 直播令牌会周期性刷新，但刷新地址不等于切台。只在 Store 明确要求
       // 重建（切台、清晰度、回看、恢复前台）时重新初始化 IJK。
@@ -271,12 +276,18 @@ class _TvPageState extends State<TvPage> {
     return Center(
       child: AspectRatio(
         aspectRatio: player.aspectRatio ?? 16 / 9,
-        child: FijkView(
-          player: player.player,
-          fit: FijkFit.contain,
-          color: Colors.black,
-          fs: false,
-          panelBuilder: (_, __, ___, ____, _____) => const SizedBox.shrink(),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            FijkView(
+              player: player.player,
+              fit: FijkFit.contain,
+              color: Colors.black,
+              fs: false,
+              panelBuilder: (_, __, ___, ____, _____) => const SizedBox.shrink(),
+            ),
+            if (!player.rendered) const ColoredBox(color: Colors.black),
+          ],
         ),
       ),
     );
