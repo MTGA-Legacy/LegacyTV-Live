@@ -374,7 +374,7 @@ class TvStore extends ChangeNotifier {
           }
         }));
       }
-      if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
+      if (generation == _resolveGeneration && !_backgroundPaused) {
         _scheduleRefresh(channel, playbackTime);
       }
     } catch (e, st) {
@@ -397,7 +397,7 @@ class TvStore extends ChangeNotifier {
         _logger.warning('${channel.name} 地址刷新异常，继续使用当前播放地址：$e');
       }
       _logger.error('${channel.name} 解析失败', e, st);
-      if (generation == _resolveGeneration && stream != null && !_backgroundPaused) {
+      if (generation == _resolveGeneration && !_backgroundPaused) {
         _scheduleRefresh(channel, playbackTime);
       }
     } finally {
@@ -503,8 +503,13 @@ class TvStore extends ChangeNotifier {
     _nextRefreshAt = null;
     if (_backgroundPaused) return;
     // BK 地址令牌大约 12 秒过期，提前 4 秒续期；本地 HLS 代理会把新
-    // 清单交给现有 IJK 实例，续期不会重新起播。
-    final refreshDelay = playbackTime == null && stream?.source == 'bkliveinfo' ? const Duration(seconds: 8) : const Duration(seconds: 30);
+    // 清单交给现有 IJK 实例，续期不会重新起播。首次解析没有拿到地址时
+    // 也使用同一个计时器做轻量退避，避免页面永久停在“无法获取地址”。
+    final refreshDelay = stream == null
+        ? const Duration(seconds: 5)
+        : playbackTime == null && stream?.source == 'bkliveinfo'
+            ? const Duration(seconds: 8)
+            : const Duration(seconds: 30);
     _nextRefreshAt = DateTime.now().add(refreshDelay);
     _refreshTimer = Timer(refreshDelay, () async {
       if (_backgroundPaused || current != channel) return;

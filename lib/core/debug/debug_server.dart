@@ -112,6 +112,7 @@ class DebugServer {
         'backgroundPaused': player.backgroundPaused || store.backgroundPaused,
         'decoder': player.decoderMode,
         'quality': store.quality == TvQuality.high ? 'high' : 'standard',
+        'targetResolution': store.quality == TvQuality.high ? '1920x1080' : '1280x720',
         'autoRetry': store.autoRetry,
         'providerTitle': store.provider.title,
         'deepDiagnostics': deepDiagnosticsEnabled,

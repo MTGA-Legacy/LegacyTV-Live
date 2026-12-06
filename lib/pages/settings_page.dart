@@ -168,6 +168,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   const Text('状态', style: TextStyle(color: Colors.lightBlueAccent, fontSize: 18)),
                   _statusItem('解码方式', '软件解码（IJK/FFmpeg）'),
                   _statusItem('当前画面', player.resolution == Size.zero ? '等待首帧' : '${player.resolution.width.toInt()} × ${player.resolution.height.toInt()}'),
+                  _statusItem('目标画质', store.quality == TvQuality.high ? '1080p（1920 × 1080）' : '720p（1280 × 720）'),
                   _statusItem('播放状态', _stateLabel(player.state)),
                   _statusItem('诊断', player.diagnosis),
                   _statusItem('缓冲状态', player.buffering ? '缓冲中 (${player.bufferPercent}%)' : '正常'),

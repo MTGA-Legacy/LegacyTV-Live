@@ -58,11 +58,14 @@ jobs:
         run: |
           # Flutter 的 split-per-abi 会给 arm32/arm64 各自追加 ABI 偏移。
           # 为避免用户在不同 ABI 之间更新时被 Android 判定为降级，
-          # 每个 Actions run 预留 10000 个 versionCode。基线高于历史
-          # 2,325,000，保证本地构建和旧深度包也能覆盖安装。
+          # 每个 Actions run 预留 10000 个 versionCode。为避免用户在不同
+          # ABI 之间更新时被 Android 判定为降级，32/64 位 APK 由 Flutter
+          # 自动追加 ABI 偏移。深度诊断包在同一 run 内额外增加 5000，
+          # 这样普通包与深度包都能按构建顺序覆盖安装。
           BUILD_NUMBER=$((2500000 + GITHUB_RUN_NUMBER * 10000))
           if [[ "$DEEP_DIAGNOSTICS" == "true" ]]; then
             BUILD_SUFFIX="-deep"
+            BUILD_NUMBER=$((BUILD_NUMBER + 5000))
           else
             BUILD_SUFFIX=""
           fi
