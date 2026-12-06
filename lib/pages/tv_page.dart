@@ -34,6 +34,7 @@ class _TvPageState extends State<TvPage> {
   Timer? _progressTimer;
   bool _showInfo = true;
   bool _backInFlight = false;
+  DateTime? _lastBackAt;
   String? _notice;
   Timer? _noticeTimer;
   late final _exitCoordinator = TvExitCoordinator(
@@ -206,7 +207,11 @@ class _TvPageState extends State<TvPage> {
       }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.select) {
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA ||
+        key == LogicalKeyboardKey.space) {
       if (_programPanelVisible) {
         _selectProgram();
       } else if (_panelVisible) {
@@ -244,6 +249,10 @@ class _TvPageState extends State<TvPage> {
 
   void _handleBack() {
     if (_backInFlight) return;
+    final now = DateTime.now();
+    final lastBack = _lastBackAt;
+    if (lastBack != null && now.difference(lastBack) < const Duration(milliseconds: 250)) return;
+    _lastBackAt = now;
     switch (TvBackPolicy.decide(
       programPanelVisible: _programPanelVisible,
       channelPanelVisible: _panelVisible,
