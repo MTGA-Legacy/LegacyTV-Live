@@ -45,6 +45,10 @@ class LocalHlsProxy {
   String? lastVariantQuality;
   int? lastMediaSequence;
   int? lastSegmentCount;
+  int manifestCacheHits = 0;
+  DateTime? lastManifestCacheAt;
+  String? _lastManifestCandidate;
+  String? _lastManifestText;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -73,6 +77,8 @@ class LocalHlsProxy {
         'lastVariantQuality': lastVariantQuality,
         'lastMediaSequence': lastMediaSequence,
         'lastSegmentCount': lastSegmentCount,
+        'manifestCacheHits': manifestCacheHits,
+        'lastManifestCacheAt': lastManifestCacheAt?.toIso8601String(),
       };
 
   LocalHlsProxy({required this.store}) {
@@ -208,6 +214,9 @@ class LocalHlsProxy {
         request.response.write(rewritten);
         await request.response.close();
         manifestValid = true;
+        _lastManifestCandidate = candidate;
+        _lastManifestText = rewritten;
+        lastManifestCacheAt = DateTime.now();
         _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, true);
         _recordManifest(success: true, statusCode: fetched.statusCode, startedAt: startedAt, keyMethods: encryptionMethods.toList());
         DiagnosticsStore.record('hls_manifest', {
@@ -231,6 +240,28 @@ class LocalHlsProxy {
       }
     }
 
+    // CDN 清单偶发超时不应立即让 IJK 丢失整个播放链路。短时间内复用
+    // 最近一次同一候选的已改写清单，让播放器继续请求下一个分片；下一次
+    // 播放列表刷新仍会回到上游，令牌恢复后自动切换到新清单。
+    final cachedAt = lastManifestCacheAt;
+    final currentCandidate = allCandidates.isEmpty ? null : allCandidates[startIndex];
+    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
+      manifestCacheHits++;
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl; charset=utf-8')
+        ..headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate')
+        ..headers.set(HttpHeaders.pragmaHeader, 'no-cache')
+        ..headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
+      request.response.write(_lastManifestText);
+      await request.response.close();
+      _recordManifest(success: true, statusCode: HttpStatus.ok, startedAt: startedAt, reason: 'stale_cache');
+      DiagnosticsStore.record('hls_manifest_cache', {
+        'candidateIndex': startIndex,
+        'ageMs': DateTime.now().difference(cachedAt).inMilliseconds,
+      });
+      return;
+    }
     request.response.statusCode = HttpStatus.badGateway;
     await request.response.close();
     if (!manifestValid) _recordManifest(success: false, statusCode: lastStatusCode, startedAt: startedAt, reason: 'upstream_unavailable');
@@ -372,8 +403,9 @@ class LocalHlsProxy {
     final lines = text.split(RegExp(r'\r?\n'));
     _HlsVariant? selected;
     // 不要用一个可能小于候选评分的固定上限。没有精确目标档位时，
-    // 分辨率距离会乘以 1e9；例如 1440p/720p 都可能超过 1 << 30，
-    // 结果会让 selected 保持为空，IJK 直接收到未拍平的 master 清单。
+    // 高质量要优先选择不低于 1080p 的档位，避免因为“距离 720p 更近”
+    // 而静默降档；标准质量则优先选择不高于 720p 的档位，控制老电视
+    // 的软件解码负载。
     int? selectedScore;
     final targetHeight = quality == TvQuality.high ? 1080 : 720;
     for (var index = 0; index < lines.length; index++) {
@@ -390,10 +422,10 @@ class LocalHlsProxy {
         final frameRate = double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
         final candidate = _HlsVariant(uri, width, height, frameRate, bandwidth);
         final score = height == null
-            ? 100000
-            : height > targetHeight
-                ? 10000 + height - targetHeight
-                : targetHeight - height;
+            ? 1000000000
+            : quality == TvQuality.high
+                ? (height >= targetHeight ? height - targetHeight : 1000000 + targetHeight - height)
+                : (height <= targetHeight ? targetHeight - height : 1000000 + height - targetHeight);
         // 同一分辨率下优先 30fps，再优先较低码率。对 API19 的软件解码而言，
         // 这仍是 1080p，但能减少每秒帧数和每秒需要处理的数据量；如果只有
         // 60fps 或只有一个 1080p 档位，则仍然保持 1080p，不静默降到 720p。

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -44,10 +45,12 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   static const _bkAppVersionCode = '300090';
   static const _bkSdtFrom = 'v3021';
   static const _bkPackage = 'com.cctv.yangshipin.app.iphone';
-  // 地址接口只负责拿短时播放令牌。超过这个时间仍未返回时，继续等待
-  // 只会把电视首帧推迟到旧接口回退结束；播放器自身会在下一轮继续重试。
-  static const _streamRequestTimeout = Duration(seconds: 8);
-  static const _legacyRequestTimeout = Duration(seconds: 10);
+  // 直播首帧不能被某一个接口的超时拖住。央视频的 bkliveinfo 是首选，
+  // 旧 player/auth 链路只在首选接口稍慢或返回空时延迟启动，避免电视每次
+  // 进入频道都完整等待一轮 8~10 秒的串行回退。
+  static const _streamRequestTimeout = Duration(seconds: 6);
+  static const _legacyRequestTimeout = Duration(seconds: 6);
+  static const _legacyFallbackDelay = Duration(milliseconds: 1200);
   // Android 端直接请求 playbacktime=0 会命中实时 CDN 的 403 策略。
   // 直播使用一个很短的时移窗口，既能保持接近实时，也能拿到可播放的 HLS 清单。
   static const _liveTimeshiftHoldbackSeconds = 35;
@@ -99,11 +102,55 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     final playbackSeconds = playbackTime == null
         ? math.max(0, nowSeconds - _liveTimeshiftHoldbackSeconds)
         : playbackTime.millisecondsSinceEpoch ~/ 1000;
-    final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
-    if (bk != null) return bk;
-    // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
-    if (playbackTime == null) return _resolveLegacyStream(channel, quality: quality);
-    return null;
+    final bk = _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
+    // 回看只使用 bkliveinfo，避免旧接口把固定的回看时间误当成直播。
+    if (playbackTime != null) return bk;
+    return _resolveLiveWithDelayedFallback(channel, quality, bk);
+  }
+
+  /// 首选接口在正常网络下通常很快返回；只有它超过一个短窗口仍未返回时，
+  /// 才启动旧接口。这样既保留兼容链路，也把“首次进入固定等待 8 秒”的
+  /// 体验压缩到首个可用接口的响应时间。
+  Future<TvStream?> _resolveLiveWithDelayedFallback(
+    TvChannel channel,
+    TvQuality quality,
+    Future<TvStream?> primary,
+  ) {
+    final result = Completer<TvStream?>();
+    Timer? fallbackTimer;
+    Future<TvStream?>? fallback;
+    var primaryDone = false;
+    var fallbackDone = false;
+
+    void finishIfEmpty() {
+      if (primaryDone && (fallback == null || fallbackDone) && !result.isCompleted) {
+        result.complete(null);
+      }
+    }
+
+    void startFallback() {
+      if (fallback != null || result.isCompleted) return;
+      fallback = _resolveLegacyStream(channel, quality: quality);
+      fallback!.then((stream) {
+        fallbackDone = true;
+        if (stream != null && !result.isCompleted) result.complete(stream);
+        finishIfEmpty();
+      });
+    }
+
+    fallbackTimer = Timer(_legacyFallbackDelay, startFallback);
+    primary.then((stream) {
+      primaryDone = true;
+      fallbackTimer?.cancel();
+      if (stream != null && !result.isCompleted) {
+        result.complete(stream);
+      } else {
+        // 首选接口明确返回空时，不再等待延迟窗口。
+        startFallback();
+      }
+      finishIfEmpty();
+    });
+    return result.future;
   }
 
   Future<TvStream?> _resolveBkStream(
@@ -166,7 +213,9 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         'Accept': 'application/json',
         'Accept-Encoding': 'identity',
         'Cache-Control': 'no-cache',
-        'Connection': 'close',
+        // 复用同一条 TLS 连接可明显减少 Android 4.4 首次进入时的握手等待。
+        // HttpClient 自身仍有 idleTimeout，失效连接会自动回收。
+        'Connection': 'keep-alive',
         'Referer': 'https://live.cctv.cn/',
       }).timeout(_streamRequestTimeout);
       final clockChanged = _syncServerClock(response, 'bkliveinfo');
