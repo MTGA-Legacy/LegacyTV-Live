@@ -284,7 +284,7 @@ void main() {
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
-          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
+          ..write('#EXTM3U\n#EXTINF:5,\ninline-$height.ts\n');
       } else if (path.endsWith('/1080-60.m3u8') || path.endsWith('/1080-30.m3u8') || path.endsWith('/720.m3u8')) {
         final height = path.endsWith('/720.m3u8') ? '720' : '1080';
         request.response
