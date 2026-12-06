@@ -47,6 +47,27 @@ class _FakeProvider implements TvProvider {
   }
 }
 
+class _QueuedProvider extends _FakeProvider {
+  final Completer<void> firstRequestStarted = Completer<void>();
+  final Completer<void> releaseFirstRequest = Completer<void>();
+  final requestedChannels = <String>[];
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
+    requestedChannels.add(channel.id);
+    if (requestedChannels.length == 1) {
+      firstRequestStarted.complete();
+      await releaseFirstRequest.future;
+    }
+    return TvStream(
+      url: 'https://live.example.test/${channel.id}.m3u8',
+      candidates: ['https://live.example.test/${channel.id}.m3u8'],
+      source: 'bkliveinfo',
+      quality: quality,
+    );
+  }
+}
+
 void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -117,6 +138,27 @@ void main() {
     expect(identical(first, second), isTrue);
     await Future.wait([first, second]);
     expect(provider.streamRequests, 1);
+    store.dispose();
+  });
+
+  test('切台时会丢弃队列中尚未开始的旧频道解析', () async {
+    final provider = _QueuedProvider();
+    const firstChannel = TvChannel(id: 'first', name: '第一台', cnlid: 'first', channelNumber: 1);
+    const secondChannel = TvChannel(id: 'second', name: '第二台', cnlid: 'second', channelNumber: 2);
+    final store = TvStore(provider: provider)
+      ..channels = const [firstChannel, secondChannel]
+      ..current = firstChannel;
+
+    final first = store.resolveCurrent();
+    await provider.firstRequestStarted.future;
+    final queuedOld = store.resolveCurrent(force: true);
+    final switched = store.select(secondChannel);
+    provider.releaseFirstRequest.complete();
+    await Future.wait([first, queuedOld, switched]);
+
+    expect(provider.requestedChannels, ['first', 'second']);
+    expect(store.current, secondChannel);
+    expect(store.stream?.url, 'https://live.example.test/second.m3u8');
     store.dispose();
   });
 

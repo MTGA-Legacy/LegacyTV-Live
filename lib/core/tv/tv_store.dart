@@ -173,6 +173,9 @@ class TvStore extends ChangeNotifier {
   Future<void> setQuality(TvQuality value) async {
     if (_disposed) return;
     if (TvPreferences.quality == value) return;
+    // 让已经在网络中的旧清晰度请求失效，避免它返回后覆盖新的 1080p/720p
+    // 选择。真正的请求仍由串行队列执行，避免同时打爆短时令牌。
+    _resolveGeneration++;
     TvPreferences.quality = value;
     if (current == null) return;
     final playback = isCatchup ? playbackTime : null;
@@ -196,11 +199,28 @@ class TvStore extends ChangeNotifier {
     _notifyListeners();
   }
 
+  /// 节目单为空时由电视页面触发一次轻量重试，不影响当前播放地址。
+  Future<void> retryPrograms() async {
+    if (_disposed || current == null) return;
+    final channel = current!;
+    final providerId = provider.id;
+    _programsLoadedAt = null;
+    _programRefreshKey = null;
+    final loaded = await _loadPrograms(channel, providerId);
+    if (_disposed || current != channel || provider.id != providerId) return;
+    if (loaded.isNotEmpty) {
+      programs = loaded;
+      _programsLoadedAt = DateTime.now();
+    }
+    _notifyListeners();
+  }
+
   Future<void> playProgram(TvProgram program) async {
     if (_disposed) return;
     final channel = current;
     if (channel == null || program.start == null) return;
     _refreshTimer?.cancel();
+    _resolveGeneration++;
     _playbackBase = program.start;
     _playbackStartedAt = DateTime.now();
     selectedProgram = program;
@@ -214,6 +234,7 @@ class TvStore extends ChangeNotifier {
   Future<void> returnToLive() async {
     if (_disposed) return;
     _refreshTimer?.cancel();
+    _resolveGeneration++;
     _playbackBase = null;
     _playbackStartedAt = null;
     selectedProgram = null;
@@ -228,6 +249,7 @@ class TvStore extends ChangeNotifier {
     if (_disposed) return;
     final playback = isCatchup ? playbackTime : null;
     _refreshTimer?.cancel();
+    _resolveGeneration++;
     stream = null;
     _streamNeedsRestart = true;
     error = null;
@@ -240,17 +262,30 @@ class TvStore extends ChangeNotifier {
   /// 央视频的短时令牌会被快速替换，代理拿到的清单也会互相覆盖。
   Future<void> resolveCurrent({DateTime? playbackTime, bool force = false}) {
     if (_disposed || _backgroundPaused || current == null) return Future<void>.value();
-    final channelId = current!.id;
+    final requestedChannel = current!;
+    final requestedProvider = provider;
+    final requestedQuality = quality;
+    final channelId = requestedChannel.id;
     final playbackKey = playbackTime?.millisecondsSinceEpoch;
-    final requestKey = '$channelId|${quality.key}|${playbackKey ?? 'live'}';
+    final requestKey = '$channelId|${requestedQuality.key}|${playbackKey ?? 'live'}';
     final queued = _queuedResolveFuture;
     if (!force && queued != null && _queuedResolveKey == requestKey) return queued;
 
     final operation = _resolveQueue.then<void>(
-      (_) => _resolveCurrentNow(playbackTime: playbackTime),
+      (_) => _resolveCurrentNow(
+        playbackTime: playbackTime,
+        expectedChannel: requestedChannel,
+        expectedProvider: requestedProvider,
+        expectedQuality: requestedQuality,
+      ),
       onError: (Object error, StackTrace stack) {
         _logger.warning('清理上一次地址解析队列错误：${error.runtimeType}');
-        return _resolveCurrentNow(playbackTime: playbackTime);
+        return _resolveCurrentNow(
+          playbackTime: playbackTime,
+          expectedChannel: requestedChannel,
+          expectedProvider: requestedProvider,
+          expectedQuality: requestedQuality,
+        );
       },
     );
     _queuedResolveKey = requestKey;
@@ -264,10 +299,15 @@ class TvStore extends ChangeNotifier {
     return operation;
   }
 
-  Future<void> _resolveCurrentNow({DateTime? playbackTime}) async {
+  Future<void> _resolveCurrentNow({
+    DateTime? playbackTime,
+    required TvChannel expectedChannel,
+    required TvProvider expectedProvider,
+    required TvQuality expectedQuality,
+  }) async {
     if (_disposed || _backgroundPaused) return;
     final channel = current;
-    if (channel == null) return;
+    if (channel == null || channel != expectedChannel || provider != expectedProvider || quality != expectedQuality) return;
     final generation = ++_resolveGeneration;
     _lastResolveAt = DateTime.now();
     _lastResolveError = null;
@@ -277,7 +317,7 @@ class TvStore extends ChangeNotifier {
     error = null;
     _notifyListeners();
     try {
-      final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: quality);
+      final nextStream = await provider.resolveStreamAt(channel, playbackTime, quality: expectedQuality);
       if (generation != _resolveGeneration || current != channel) return;
       if (nextStream != null && nextStream.url.isNotEmpty) {
         final hadStream = stream != null && stream!.url.isNotEmpty;

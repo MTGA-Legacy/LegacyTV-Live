@@ -34,6 +34,8 @@ class _TvPageState extends State<TvPage> {
   Timer? _progressTimer;
   bool _showInfo = true;
   bool _backInFlight = false;
+  String? _notice;
+  Timer? _noticeTimer;
   late final _exitCoordinator = TvExitCoordinator(
     stopRefreshing: () async => store.pauseBackgroundRefresh(),
     stopPlayer: player.disposePlayer,
@@ -91,6 +93,7 @@ class _TvPageState extends State<TvPage> {
   @override
   void dispose() {
     _hideInfoTimer?.cancel();
+    _noticeTimer?.cancel();
     _progressTimer?.cancel();
     store.removeListener(_onStoreChanged);
     player.removeListener(_onPlayerChanged);
@@ -119,7 +122,11 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _openProgramPanel() {
-    if (store.programs.isEmpty) return;
+    if (store.programs.isEmpty) {
+      _showNotice('节目单暂不可用，正在重试');
+      unawaited(store.retryPrograms());
+      return;
+    }
     final current = store.currentProgram;
     final index = current == null ? 0 : store.programs.indexOf(current);
     setState(() {
@@ -253,6 +260,15 @@ class _TvPageState extends State<TvPage> {
     }));
   }
 
+  void _showNotice(String message) {
+    _noticeTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _notice = message);
+    _noticeTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _notice = null);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope(
@@ -274,8 +290,23 @@ class _TvPageState extends State<TvPage> {
               if (_showInfo) _buildInfoBar(),
               if (store.loading || (store.resolving && store.stream == null)) _buildLoading(),
               if (store.error != null && !store.loading) _buildError(),
-              _buildChannelPanel(),
-              _buildProgramPanel(),
+              ExcludeFocus(child: _buildChannelPanel()),
+              ExcludeFocus(child: _buildProgramPanel()),
+              if (_notice != null)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 34,
+                  child: Center(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(10)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+                        child: Text(_notice!, style: const TextStyle(color: Colors.black, fontSize: 18)),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
