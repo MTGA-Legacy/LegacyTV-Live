@@ -427,32 +427,37 @@ class LocalHlsProxy {
     for (var index = 0; index < lines.length; index++) {
       if (!lines[index].trim().startsWith('#EXT-X-STREAM-INF')) continue;
       final attributes = lines[index].trim();
-      for (var next = index + 1; next < lines.length; next++) {
-        final value = lines[next].trim();
-        if (value.isEmpty || value.startsWith('#')) continue;
-        final uri = _resolvePlaylistUri(base, value);
-        final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
-        final width = int.tryParse(resolution?.group(1) ?? '');
-        final height = int.tryParse(resolution?.group(2) ?? '');
-        final bandwidth = int.tryParse(RegExp(r'(?:AVERAGE-BANDWIDTH|BANDWIDTH)=(\d+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
-        final frameRate = double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
-        final candidate = _HlsVariant(uri, width, height, frameRate, bandwidth);
-        final score = height == null
-            ? 1000000000
-            : quality == TvQuality.high
-                ? (height >= targetHeight ? height - targetHeight : 1000000 + targetHeight - height)
-                : (height <= targetHeight ? targetHeight - height : 1000000 + height - targetHeight);
-        // 同一分辨率下优先 30fps，再优先较低码率。对 API19 的软件解码而言，
-        // 这仍是 1080p，但能减少每秒帧数和每秒需要处理的数据量；如果只有
-        // 60fps 或只有一个 1080p 档位，则仍然保持 1080p，不静默降到 720p。
-        final framePenalty = height == targetHeight && frameRate != null && frameRate > 30 ? 100000000 : 0;
-        final adjustedScore = score * 1000000000 + framePenalty + (bandwidth ?? 0);
-        final bestScore = selectedScore;
-        if (bestScore == null || adjustedScore < bestScore) {
-          selected = candidate;
-          selectedScore = adjustedScore;
+      String? value = RegExp(r'\bURI="([^"]+)"', caseSensitive: false).firstMatch(attributes)?.group(1);
+      if (value == null) {
+        for (var next = index + 1; next < lines.length; next++) {
+          final nextValue = lines[next].trim();
+          if (nextValue.isEmpty || nextValue.startsWith('#')) continue;
+          value = nextValue;
+          break;
         }
-        break;
+      }
+      if (value == null || value.isEmpty) continue;
+      final uri = _resolvePlaylistUri(base, value);
+      final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
+      final width = int.tryParse(resolution?.group(1) ?? '');
+      final height = int.tryParse(resolution?.group(2) ?? '');
+      final bandwidth = int.tryParse(RegExp(r'(?:AVERAGE-BANDWIDTH|BANDWIDTH)=(\d+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
+      final frameRate = double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
+      final candidate = _HlsVariant(uri, width, height, frameRate, bandwidth);
+      final score = height == null
+          ? 1000000000
+          : quality == TvQuality.high
+              ? (height >= targetHeight ? height - targetHeight : 1000000 + targetHeight - height)
+              : (height <= targetHeight ? targetHeight - height : 1000000 + height - targetHeight);
+      // 同一分辨率下优先 30fps，再优先较低码率。对 API19 的软件解码而言，
+      // 这仍是 1080p，但能减少每秒帧数和每秒需要处理的数据量；如果只有
+      // 60fps 或只有一个 1080p 档位，则仍然保持 1080p，不静默降到 720p。
+      final framePenalty = height == targetHeight && frameRate != null && frameRate > 30 ? 100000000 : 0;
+      final adjustedScore = score * 1000000000 + framePenalty + (bandwidth ?? 0);
+      final bestScore = selectedScore;
+      if (bestScore == null || adjustedScore < bestScore) {
+        selected = candidate;
+        selectedScore = adjustedScore;
       }
     }
     return selected;

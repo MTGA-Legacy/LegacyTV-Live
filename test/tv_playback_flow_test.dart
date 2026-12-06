@@ -272,6 +272,19 @@ void main() {
               '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60\n1080-60.m3u8\n'
               '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30\n1080-30.m3u8\n'
               '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720.m3u8\n');
+      } else if (path.endsWith('/inline-master.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30,URI="inline-1080.m3u8"\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,URI="inline-720.m3u8"\n');
+      } else if (path.endsWith('/inline-1080.m3u8') || path.endsWith('/inline-720.m3u8')) {
+        final height = path.endsWith('/inline-720.m3u8') ? '720' : '1080';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
       } else if (path.endsWith('/1080-60.m3u8') || path.endsWith('/1080-30.m3u8') || path.endsWith('/720.m3u8')) {
         final height = path.endsWith('/720.m3u8') ? '720' : '1080';
         request.response
@@ -343,6 +356,21 @@ void main() {
     expect(proxy.diagnostics['lastVariantHeight'], 1080);
     expect(proxy.diagnostics['lastVariantFrameRate'], 30);
     expect(proxy.diagnostics['lastVariantBandwidth'], 2500000);
+
+    store.stream = TvStream(
+      url: '${root}inline-master.m3u8',
+      candidates: ['${root}inline-master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final inlineRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final inlineResponse = await inlineRequest.close();
+    final inlinePlaylist = await inlineResponse.transform(utf8.decoder).join();
+    expect(inlineResponse.statusCode, HttpStatus.ok);
+    final encodedInline = RegExp(r'/hls\?url=([^\n]+)').firstMatch(inlinePlaylist)!.group(1)!;
+    final decodedInline = utf8.decode(base64Url.decode(encodedInline + '=' * ((4 - encodedInline.length % 4) % 4)));
+    expect(decodedInline, endsWith('/inline-1080.ts'));
+    expect(proxy.diagnostics['lastVariantHeight'], 1080);
 
     // 目标清晰度不存在时仍要选择最接近的媒体档位，不能把 master 清单
     // 原样交给 IJK。这个场景会让旧的 1 << 30 上限无法选中任何候选。
