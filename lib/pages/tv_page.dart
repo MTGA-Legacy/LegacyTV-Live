@@ -143,6 +143,12 @@ class _TvPageState extends State<TvPage> {
     if (entries.isEmpty) return;
     final index = _programIndex.clamp(0, entries.length - 1).toInt();
     final program = entries[index].program;
+    // 层级节目单可能包含没有播放时间的分组节点。它们只是导航项，
+    // 不能交给回看解析；保持面板打开，避免按 OK 后页面无响应。
+    if (program.start == null) {
+      _showNotice(program.children.isEmpty ? '该节目没有可用回看时间' : '请选择下级节目');
+      return;
+    }
     setState(() => _programPanelVisible = false);
     unawaited(store.playProgram(program));
   }
