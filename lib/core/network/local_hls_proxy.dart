@@ -191,7 +191,10 @@ class LocalHlsProxy {
         lastVariantBandwidth = variant?.bandwidth;
         lastVariantQuality = stream.quality.key;
         if (variant != null) {
-          fetched = await _fetchManifest(variant.uri, stream);
+          // 主清单选档后的媒体清单也必须受同一个总截止时间约束。
+          // 如果只限制主清单，坏 CDN 会在这里按连接、响应头和正文
+          // 分段等待，Android 4.4 首次进入会再次出现数秒空等。
+          fetched = await _fetchManifest(variant.uri, stream).timeout(_manifestRequestTimeout);
           lastStatusCode = fetched.statusCode;
           if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
             _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
