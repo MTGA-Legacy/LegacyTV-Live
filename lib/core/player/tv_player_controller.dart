@@ -97,7 +97,14 @@ class TvPlayerController extends ChangeNotifier {
   /// 使用位置停滞和原生视频输出帧率停滞两个信号。
   // 位置停滞代表音频时钟还在走、视频时间轴没有推进；它和底层帧率为零
   // 是两种不同证据，分别用于区分“有声无画”和纯视频解码停滞。
-  bool get audioVideoStalled => audioRendered && videoRendered && videoStalled && !buffering;
+  bool get audioVideoStalled =>
+      audioRendered &&
+      videoRendered &&
+      videoStalled &&
+      !buffering &&
+      // 原生指标可用且视频输出帧率为零时，归类为解码停滞；只有
+      // 没有帧率指标或仍有视频输出时，才归类为音频继续而视频位置不动。
+      (!_videoMetricsSupported || videoDecodeFps > 0 || videoOutputFps > 0);
   bool get videoMetricsSupported => _videoMetricsSupported;
   bool get videoOutputStalled =>
       _videoMetricsSupported &&
@@ -160,7 +167,7 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> _sampleVideoMetrics() async {
-    if (_disposed || _backgroundPaused || !rendered || state != TvPlaybackState.playing) return;
+    if (_disposed || _backgroundPaused || (state != TvPlaybackState.playing && state != TvPlaybackState.loading) || (!rendered && !audioRendered)) return;
     try {
       final metrics = await player.getVideoMetrics();
       videoDecodeFps = (metrics['videoDecodeFps'] as num?)?.toDouble() ?? 0;
@@ -183,7 +190,6 @@ class TvPlayerController extends ChangeNotifier {
       // 首帧已经渲染且音频也已启动后，连续多次采样都没有解码/输出帧，
       // 才把它交给停滞恢复逻辑。
       final noVideoFrames = _videoMetricsSupported &&
-          videoRendered &&
           audioRendered &&
           videoDecodeFps <= 0 &&
           videoOutputFps <= 0 &&
