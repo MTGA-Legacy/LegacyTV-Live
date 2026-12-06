@@ -211,7 +211,7 @@ class LocalHlsProxy {
       await request.response.close();
       return;
     }
-    final sourceUri = source!;
+    final sourceUri = source;
     if (sourceUri.scheme != 'http' && sourceUri.scheme != 'https') {
       request.response.statusCode = HttpStatus.badRequest;
       await request.response.close();
