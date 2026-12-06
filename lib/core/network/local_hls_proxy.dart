@@ -391,7 +391,7 @@ class LocalHlsProxy {
         final adjustedScore = score + (height == targetHeight && frameRate != null && frameRate > 30 ? 100 + frameRate : 0);
         if (adjustedScore < selectedScore) {
           selected = candidate;
-          selectedScore = adjustedScore;
+          selectedScore = adjustedScore.toInt();
         }
         break;
       }
