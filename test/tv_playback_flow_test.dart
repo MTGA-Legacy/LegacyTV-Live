@@ -283,6 +283,9 @@ void main() {
     expect(highPlaylist, contains('/hls?url='));
     final encodedHigh = RegExp(r'/hls\?url=([^\n]+)').firstMatch(highPlaylist)!.group(1)!;
     final decodedHigh = utf8.decode(base64Url.decode(encodedHigh + '=' * ((4 - encodedHigh.length % 4) % 4)));
-    expect(decodedHigh, endsWith('/1080-30.ts'));
+    expect(decodedHigh, endsWith('/1080.ts'));
+    expect(proxy.diagnostics['lastVariantWidth'], 1920);
+    expect(proxy.diagnostics['lastVariantHeight'], 1080);
+    expect(proxy.diagnostics['lastVariantFrameRate'], 30);
   });
 }
