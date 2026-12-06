@@ -264,7 +264,7 @@ void main() {
         request.response
           ..statusCode = HttpStatus.badGateway
           ..write('bad');
-      } else if (path.endsWith('/master.m3u8')) {
+      } else if (path == '/master.m3u8') {
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
