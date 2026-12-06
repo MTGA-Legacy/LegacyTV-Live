@@ -60,12 +60,12 @@ jobs:
           # 为避免用户在不同 ABI 之间更新时被 Android 判定为降级，
           # 每个 Actions run 预留 10000 个 versionCode。为避免用户在不同
           # ABI 之间更新时被 Android 判定为降级，32/64 位 APK 由 Flutter
-          # 自动追加 ABI 偏移。深度诊断包在同一 run 内额外增加 5000，
-          # 这样普通包与深度包都能按构建顺序覆盖安装。
+          # 自动追加 ABI 偏移。深度包使用同一 run 内更高的变体偏移，
+          # 下一次 run 的普通包仍然会整体高于上一 run 的深度包。
           BUILD_NUMBER=$((2500000 + GITHUB_RUN_NUMBER * 10000))
           if [[ "$DEEP_DIAGNOSTICS" == "true" ]]; then
             BUILD_SUFFIX="-deep"
-            BUILD_NUMBER=$((BUILD_NUMBER + 5000))
+            BUILD_NUMBER=$((BUILD_NUMBER + 3000))
           else
             BUILD_SUFFIX=""
           fi

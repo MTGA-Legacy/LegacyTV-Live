@@ -55,8 +55,8 @@ class TvPlayerController extends ChangeNotifier {
   int? videoDecoder;
   int? seekLoadDurationMs;
   bool _videoMetricsSupported = false;
-  int maxBufferBytes = 8 * 1024 * 1024;
-  String codecTuning = 'skip_loop_filter=nonref';
+  int maxBufferBytes = 12 * 1024 * 1024;
+  String codecTuning = 'skip_loop_filter=nonref;skip_frame=nonref;fast=1;threads=2';
   int _lastProxyMediaFailures = 0;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
@@ -471,12 +471,14 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> _applyOptions({TvQuality quality = TvQuality.high}) async {
-    // 1080p 是默认目标。给高质量档位留出更大的输入缓冲，避免单个
-    // 1080p HLS 分片较大时因为 4 MiB 上限频繁进入缓冲；720p 仍保持较小
-    // 的内存占用。skip_loop_filter=nonref 只跳过非参考帧的环路滤波，
-    // 保留 1080p 分辨率，同时降低 Android 4.4 软件解码的 CPU 压力。
-    maxBufferBytes = quality == TvQuality.high ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
-    codecTuning = 'skip_loop_filter=nonref';
+    // 1080p 是默认目标。输入缓冲只增加到 12 MiB，避免老电视在长时间
+    // 播放时因为直播分片较大频繁耗尽缓冲；720p 仍保持较小的内存占用。
+    // fast 和两路解码线程减少 FFmpeg 软件解码的无效工作，仍然关闭硬解。
+    final highQuality = quality == TvQuality.high;
+    maxBufferBytes = highQuality ? 12 * 1024 * 1024 : 6 * 1024 * 1024;
+    codecTuning = highQuality
+        ? 'skip_loop_filter=nonref;skip_frame=nonref;fast=1;threads=2'
+        : 'skip_loop_filter=nonref;fast=1;threads=2';
     final options = FijkOption()
       ..setHostOption('request-screen-on', 1)
       // 央视频媒体清单已经由本地代理拍平；降低探测窗口可以避免老电视
@@ -493,9 +495,12 @@ class TvPlayerController extends ChangeNotifier {
       // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
       ..setPlayerOption('packet-buffering', 1)
       ..setPlayerOption('infbuf', 0)
-      // 轻度丢帧只用于追赶直播延迟，避免高丢帧导致画面出现块状损坏。
+      // 允许软件解码器在落后时丢弃可恢复帧，优先保持音视频时钟继续走。
       ..setPlayerOption('framedrop', 1)
       ..setCodecOption('skip_loop_filter', 'nonref')
+      ..setCodecOption('skip_frame', highQuality ? 'nonref' : 'default')
+      ..setCodecOption('fast', 1)
+      ..setCodecOption('threads', 2)
       ..setPlayerOption('mediacodec', 0)
       ..setPlayerOption('start-on-prepared', 1);
     try {

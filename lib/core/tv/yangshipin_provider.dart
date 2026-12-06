@@ -44,6 +44,10 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   static const _bkAppVersionCode = '300090';
   static const _bkSdtFrom = 'v3021';
   static const _bkPackage = 'com.cctv.yangshipin.app.iphone';
+  // 地址接口只负责拿短时播放令牌。超过这个时间仍未返回时，继续等待
+  // 只会把电视首帧推迟到旧接口回退结束；播放器自身会在下一轮继续重试。
+  static const _streamRequestTimeout = Duration(seconds: 8);
+  static const _legacyRequestTimeout = Duration(seconds: 10);
   // Android 端直接请求 playbacktime=0 会命中实时 CDN 的 403 策略。
   // 直播使用一个很短的时移窗口，既能保持接近实时，也能拿到可播放的 HLS 清单。
   static const _liveTimeshiftHoldbackSeconds = 35;
@@ -164,7 +168,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         'Cache-Control': 'no-cache',
         'Connection': 'close',
         'Referer': 'https://live.cctv.cn/',
-      }).timeout(const Duration(seconds: 15));
+      }).timeout(_streamRequestTimeout);
       final clockChanged = _syncServerClock(response, 'bkliveinfo');
       if (clockChanged && retryClock) {
         // 时间校正会改变直播请求的时移点。回看时间是用户选择的固定节目
@@ -343,7 +347,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         streamRequestStartedAt = DateTime.now();
         final response = await _client
             .post(Uri.parse(_liveInfoUri), headers: headers, body: jsonEncode(request))
-            .timeout(const Duration(seconds: 15));
+            .timeout(_legacyRequestTimeout);
         if (response.statusCode != 200) {
           final forbidden = response.statusCode == 401 || response.statusCode == 403;
           _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, forbidden ? 'forbidden' : 'http_error', details: {
@@ -568,7 +572,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     values['signature'] = _md5('${_canonicalParameters(values)}$_authSalt');
     final response = await _client
         .post(Uri.parse(_authUri), headers: _headers(guid, null), body: _form(values))
-        .timeout(const Duration(seconds: 15));
+        .timeout(_legacyRequestTimeout);
     if (response.statusCode != 200) {
       _recordHttp('auth', response.statusCode, requestStartedAt, 'http_error');
       _logger.warning('${channel.name} auth HTTP ${response.statusCode}');
@@ -606,7 +610,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     };
     final response = await _client
         .get(Uri.parse(_openTokenUri).replace(queryParameters: query), headers: _headers(guid, null))
-        .timeout(const Duration(seconds: 15));
+        .timeout(_legacyRequestTimeout);
     if (response.statusCode != 200) {
       _recordHttp('open_token', response.statusCode, requestStartedAt, 'http_error');
       _logger.warning('OpenAPI token HTTP ${response.statusCode}');
