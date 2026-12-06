@@ -226,10 +226,11 @@ void main() {
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
           ..write('#EXTM3U\n'
-              '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60\n1080-60.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30\n1080-30.m3u8\n'
               '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720.m3u8\n');
-      } else if (path.endsWith('/1080.m3u8') || path.endsWith('/720.m3u8')) {
-        final height = path.endsWith('/1080.m3u8') ? '1080' : '720';
+      } else if (path.endsWith('/1080-60.m3u8') || path.endsWith('/1080-30.m3u8') || path.endsWith('/720.m3u8')) {
+        final height = path.endsWith('/720.m3u8') ? '720' : '1080';
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
@@ -282,6 +283,6 @@ void main() {
     expect(highPlaylist, contains('/hls?url='));
     final encodedHigh = RegExp(r'/hls\?url=([^\n]+)').firstMatch(highPlaylist)!.group(1)!;
     final decodedHigh = utf8.decode(base64Url.decode(encodedHigh + '=' * ((4 - encodedHigh.length % 4) % 4)));
-    expect(decodedHigh, endsWith('/1080.ts'));
+    expect(decodedHigh, endsWith('/1080-30.ts'));
   });
 }

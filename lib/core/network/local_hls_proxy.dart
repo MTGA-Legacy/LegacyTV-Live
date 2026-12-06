@@ -40,6 +40,7 @@ class LocalHlsProxy {
   int? lastMediaDurationMs;
   int? lastVariantWidth;
   int? lastVariantHeight;
+  double? lastVariantFrameRate;
   String? lastVariantQuality;
   int? lastMediaSequence;
   int? lastSegmentCount;
@@ -66,6 +67,7 @@ class LocalHlsProxy {
         'lastMediaDurationMs': lastMediaDurationMs,
         'lastVariantWidth': lastVariantWidth,
         'lastVariantHeight': lastVariantHeight,
+        'lastVariantFrameRate': lastVariantFrameRate,
         'lastVariantQuality': lastVariantQuality,
         'lastMediaSequence': lastMediaSequence,
         'lastSegmentCount': lastSegmentCount,
@@ -161,6 +163,7 @@ class LocalHlsProxy {
         final variant = _firstVariant(fetched.text, fetched.uri, stream.quality);
         lastVariantWidth = variant?.width;
         lastVariantHeight = variant?.height;
+        lastVariantFrameRate = variant?.frameRate;
         lastVariantQuality = stream.quality.key;
         if (variant != null) {
           fetched = await _fetchManifest(variant.uri, stream);
@@ -212,6 +215,7 @@ class LocalHlsProxy {
           'flattenedVariant': variant != null,
           'variantWidth': lastVariantWidth,
           'variantHeight': lastVariantHeight,
+          'variantFrameRate': lastVariantFrameRate,
           'quality': stream.quality.key,
           'mediaSequence': lastMediaSequence,
           'segmentCount': lastSegmentCount,
@@ -375,15 +379,19 @@ class LocalHlsProxy {
         final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
         final width = int.tryParse(resolution?.group(1) ?? '');
         final height = int.tryParse(resolution?.group(2) ?? '');
-        final candidate = _HlsVariant(uri, width, height);
+        final frameRate = double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
+        final candidate = _HlsVariant(uri, width, height, frameRate);
         final score = height == null
             ? 100000
             : height > targetHeight
                 ? 10000 + height - targetHeight
                 : targetHeight - height;
-        if (score < selectedScore) {
+        // 同一分辨率下优先 30fps。对 API19 的软件解码而言，这仍是
+        // 1080p，但能显著减少每秒待解码帧数；如果只有 60fps，则照常选用。
+        final adjustedScore = score + (height == targetHeight && frameRate != null && frameRate > 30 ? 100 + frameRate : 0);
+        if (adjustedScore < selectedScore) {
           selected = candidate;
-          selectedScore = score;
+          selectedScore = adjustedScore;
         }
         break;
       }
@@ -455,6 +463,7 @@ class _HlsVariant {
   final Uri uri;
   final int? width;
   final int? height;
+  final double? frameRate;
 
-  const _HlsVariant(this.uri, this.width, this.height);
+  const _HlsVariant(this.uri, this.width, this.height, this.frameRate);
 }
