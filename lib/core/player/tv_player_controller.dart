@@ -223,10 +223,11 @@ class TvPlayerController extends ChangeNotifier {
       });
       final prolongedBuffering = rendered && bufferingAgeMs != null && bufferingAgeMs! >= 8000;
       final proxyMediaFailed = rendered && proxyMediaFailures >= 2 && proxyFailureRaised;
+      final stalledWithoutBuffer = rendered && videoStalled && !buffering;
       // 即使底层仍报告少量视频帧，视频时间轴持续停住也需要恢复。
       // 这正是老电视常见的“音频继续、画面冻结”形态；恢复函数自身
       // 有 6 秒冷却，避免把正常的短暂抖动变成频繁重播。
-      if ((videoOutputStalled || audioVideoStalled || prolongedBuffering || proxyMediaFailed) && autoRetry) {
+      if ((videoOutputStalled || audioVideoStalled || stalledWithoutBuffer || prolongedBuffering || proxyMediaFailed) && autoRetry) {
         await _recoverVideoStall();
       }
       if (!_disposed) notifyListeners();
