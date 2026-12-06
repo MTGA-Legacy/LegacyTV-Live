@@ -50,8 +50,11 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   // 进入频道都完整等待一轮 8~10 秒的串行回退。
   static const _streamRequestTimeout = Duration(seconds: 6);
   static const _legacyRequestTimeout = Duration(seconds: 6);
-  static const _legacyFallbackTimeout = Duration(seconds: 8);
-  static const _legacyFallbackDelay = Duration(milliseconds: 1200);
+  // 回退请求从首选接口开始后约 0.8 秒并行启动，最多占用 5 秒；
+  // 连同首选接口的 6 秒截止时间，首次进入的失败路径不会再额外拖到
+  // 9 秒以上。正常情况下首选接口仍然先返回，不等待回退。
+  static const _legacyFallbackTimeout = Duration(seconds: 5);
+  static const _legacyFallbackDelay = Duration(milliseconds: 800);
   // Android 端直接请求 playbacktime=0 会命中实时 CDN 的 403 策略。
   // 直播使用一个很短的时移窗口，既能保持接近实时，也能拿到可播放的 HLS 清单。
   static const _liveTimeshiftHoldbackSeconds = 35;
