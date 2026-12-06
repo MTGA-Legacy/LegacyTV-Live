@@ -143,7 +143,9 @@ class TvPlayerController extends ChangeNotifier {
       DiagnosticsStore.record('buffer_percent', {'percent': percent});
     });
     _metricsTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_sampleVideoMetrics()));
-    await _applyOptions();
+    // 选项会在每次真正准备播放前由 _prepareCandidate 下发。启动阶段
+    // 不必先等待 IJK 原生对象完成同一组选项的初始化，否则老电视会在
+    // 页面显示前额外等待一次；播放器方法本身会等待 native setup。
   }
 
   bool autoRetry = true;
