@@ -50,10 +50,8 @@ class DebugServer {
           'events': DiagnosticsStore.events(limit: limit),
         });
       })
-      ..post('/api/debug/deep/clear', (_) {
-        DiagnosticsStore.clear();
-        return _json({'ok': true, 'enabled': deepDiagnosticsEnabled});
-      })
+      ..get('/api/debug/deep/clear', _clearDeepDiagnostics)
+      ..post('/api/debug/deep/clear', _clearDeepDiagnostics)
       ..get('/api/debug/tv', (_) => _json(_tvStatus()))
       ..get('/api/logs', (request) {
         final limit = int.tryParse(request.url.queryParameters['limit'] ?? '') ?? 200;
@@ -226,6 +224,11 @@ class DebugServer {
         'lastResolveDurationMs': store.lastResolveDurationMs,
         'recentRequest': store.recentRequest,
       };
+
+  shelf.Response _clearDeepDiagnostics(shelf.Request request) {
+    DiagnosticsStore.clear();
+    return _json({'ok': true, 'enabled': deepDiagnosticsEnabled});
+  }
 
   shelf.Response _json(Object body) => shelf.Response.ok(jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
 
