@@ -412,8 +412,10 @@ class TvPlayerController extends ChangeNotifier {
     await player.setOption(FijkOption.formatCategory, 'referer', referer);
     await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
     if (generation != _generation) return;
-    // 所有直播候选都经过代理，备用 CDN 的短时令牌也能随清单续期。
-    final proxyUrl = !stream.catchup ? hlsProxy?.playlistUrlFor(_candidateIndex) : null;
+    // 直播和回看都经过代理。回看地址同样带短时令牌，且清单中的相对
+    // 分片和鉴权参数需要统一改写；直接把回看 URL 交给 IJK 会在播放
+    // 一段时间后失效，也无法进入分片诊断和备用 CDN 切换。
+    final proxyUrl = hlsProxy?.playlistUrlFor(_candidateIndex);
     await player.setDataSource(proxyUrl ?? currentUrl);
     if (generation != _generation) return;
     await player.prepareAsync();
