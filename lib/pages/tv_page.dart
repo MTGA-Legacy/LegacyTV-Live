@@ -33,6 +33,7 @@ class _TvPageState extends State<TvPage> {
   Timer? _hideInfoTimer;
   Timer? _progressTimer;
   bool _showInfo = true;
+  bool _backInFlight = false;
   late final _exitCoordinator = TvExitCoordinator(
     stopRefreshing: () async => store.pauseBackgroundRefresh(),
     stopPlayer: player.disposePlayer,
@@ -217,9 +218,11 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _handleBack() {
+    if (_backInFlight) return;
     switch (TvBackPolicy.decide(
       programPanelVisible: _programPanelVisible,
       channelPanelVisible: _panelVisible,
+      previousRouteAvailable: Navigator.of(context).canPop(),
     )) {
       case TvBackAction.closeProgramPanel:
         setState(() => _programPanelVisible = false);
@@ -227,8 +230,14 @@ class _TvPageState extends State<TvPage> {
       case TvBackAction.closeChannelPanel:
         setState(() => _panelVisible = false);
         break;
+      case TvBackAction.popRoute:
+        if (Navigator.of(context).canPop()) Navigator.of(context).pop();
+        break;
       case TvBackAction.exitApplication:
-        unawaited(_exitCoordinator.exit());
+        _backInFlight = true;
+        unawaited(_exitCoordinator.exit().whenComplete(() {
+          if (mounted) _backInFlight = false;
+        }));
         break;
     }
   }
@@ -239,7 +248,9 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _openSettings() {
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SettingsPage(store: store, player: player)));
+    unawaited(Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SettingsPage(store: store, player: player))).whenComplete(() {
+      if (mounted) _focusNode.requestFocus();
+    }));
   }
 
   @override

@@ -42,6 +42,9 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
   static const _bkAppVersionCode = '300090';
   static const _bkSdtFrom = 'v3021';
   static const _bkPackage = 'com.cctv.yangshipin.app.iphone';
+  // Android 端直接请求 playbacktime=0 会命中实时 CDN 的 403 策略。
+  // 直播使用一个很短的时移窗口，既能保持接近实时，也能拿到可播放的 HLS 清单。
+  static const _liveTimeshiftHoldbackSeconds = 35;
   static final Uint8List _bkTeaKey = Uint8List.fromList(convert.hex.decode('59b2f7cf725ef43c34fdd7c123411ed3'));
   static final Uint8List _bkGuardTeaKey = Uint8List.fromList(convert.hex.decode('110DBEC10C23E7D2E56A1CAD6914EF1B'));
   static final Uint8List _bkXor = Uint8List.fromList([0x84, 0x2e, 0xed, 0x08, 0xf0, 0x66, 0xe6, 0xea, 0x48, 0xb4, 0xca, 0xa9, 0x91, 0xed, 0x6f, 0xf3]);
@@ -73,8 +76,10 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
 
   @override
   Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
-    // 直播从当前窗口开始；now-35 会让播放器在短时移窗口读完后冻结。
-    final playbackSeconds = playbackTime == null ? 0 : playbackTime.millisecondsSinceEpoch ~/ 1000;
+    final nowSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final playbackSeconds = playbackTime == null
+        ? math.max(0, nowSeconds - _liveTimeshiftHoldbackSeconds)
+        : playbackTime.millisecondsSinceEpoch ~/ 1000;
     final bk = await _resolveBkStream(channel, playbackSeconds, catchup: playbackTime != null, quality: quality);
     if (bk != null) return bk;
     // 旧接口保留为短期回退，避免源站切换时直接让所有频道同时失效。
@@ -82,7 +87,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     return null;
   }
 
-  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup, required TvQuality quality}) async {
+  Future<TvStream?> _resolveBkStream(TvChannel channel, int playbackSeconds, {required bool catchup, required TvQuality quality, bool retryForbidden = true}) async {
     final requestStartedAt = DateTime.now();
     final defn = _defnFor(channel, quality);
     try {
@@ -136,8 +141,21 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         'Referer': 'https://live.cctv.cn/',
       }).timeout(const Duration(seconds: 15));
       if (response.statusCode != 200) {
-        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'http_error', details: {'quality': quality.key, 'defn': defn});
+        final forbidden = response.statusCode == 401 || response.statusCode == 403;
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, forbidden ? 'forbidden' : 'http_error', details: {
+          'quality': quality.key,
+          'defn': defn,
+          'retryable': forbidden && retryForbidden,
+        });
         _logger.warning('${channel.name} bkliveinfo HTTP ${response.statusCode}');
+        if (forbidden && retryForbidden) {
+          DiagnosticsStore.record('stream_retry', {
+            'endpoint': 'bkliveinfo',
+            'reason': 'http_${response.statusCode}',
+            'attempt': 2,
+          });
+          return _resolveBkStream(channel, playbackSeconds, catchup: catchup, quality: quality, retryForbidden: false);
+        }
         return null;
       }
       final payload = jsonDecode(utf8.decode(response.bodyBytes));
@@ -250,7 +268,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
     }
   }
 
-  Future<TvStream?> _resolveLegacyStream(TvChannel channel, {required TvQuality quality}) async {
+  Future<TvStream?> _resolveLegacyStream(TvChannel channel, {required TvQuality quality, bool retryForbidden = true}) async {
     for (var attempt = 1; attempt <= 1; attempt++) {
       final guid = _guid;
       final requestStartedAt = DateTime.now();
@@ -287,8 +305,25 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
             .post(Uri.parse(_liveInfoUri), headers: headers, body: jsonEncode(request))
             .timeout(const Duration(seconds: 15));
         if (response.statusCode != 200) {
-          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'http_error', details: {'quality': quality.key, 'defn': defn, 'stage': 'stream'});
+          final forbidden = response.statusCode == 401 || response.statusCode == 403;
+          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, forbidden ? 'forbidden' : 'http_error', details: {
+            'quality': quality.key,
+            'defn': defn,
+            'stage': 'stream',
+            'retryable': forbidden,
+          });
           _logger.warning('${channel.name} get_live_info HTTP ${response.statusCode}（第 $attempt 次）');
+          if (forbidden && retryForbidden) {
+            _sdkToken = null;
+            _sdkTokenExpiresAt = null;
+            DiagnosticsStore.record('stream_retry', {
+              'endpoint': 'get_live_info',
+              'reason': 'http_${response.statusCode}',
+              'attempt': 2,
+              'tokenCacheCleared': true,
+            });
+            return _resolveLegacyStream(channel, quality: quality, retryForbidden: false);
+          }
           continue;
         }
         final json = jsonDecode(utf8.decode(response.bodyBytes));

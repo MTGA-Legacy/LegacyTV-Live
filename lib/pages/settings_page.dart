@@ -97,6 +97,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _activateSelected() async {
+    _focusNode.requestFocus();
     switch (_selectedIndex) {
       case 0:
         final ids = store.registry.ids;
@@ -129,7 +130,11 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+        // 系统 Back 事件由 Navigator 返回上一层；遥控器 RawKey 仍走
+        // _dispatchKey，二者都不会直接触发根页面退出。
+        canPop: true,
+        child: Scaffold(
         backgroundColor: const Color(0xff101010),
         // 返回键由页面的统一焦点处理，AppBar 不再放置可抢焦点的按钮。
         appBar: AppBar(
@@ -207,7 +212,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ]),
           ),
         ),
-      );
+      ));
 
   Widget _actionItem(int index, String title, String value, IconData icon) => AnimatedContainer(
         duration: const Duration(milliseconds: 100),
