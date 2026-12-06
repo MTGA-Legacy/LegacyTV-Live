@@ -379,19 +379,22 @@ class LocalHlsProxy {
         final resolution = RegExp(r'RESOLUTION=(\d+)x(\d+)', caseSensitive: false).firstMatch(attributes);
         final width = int.tryParse(resolution?.group(1) ?? '');
         final height = int.tryParse(resolution?.group(2) ?? '');
+        final bandwidth = int.tryParse(RegExp(r'(?:AVERAGE-BANDWIDTH|BANDWIDTH)=(\d+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
         final frameRate = double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)', caseSensitive: false).firstMatch(attributes)?.group(1) ?? '');
-        final candidate = _HlsVariant(uri, width, height, frameRate);
+        final candidate = _HlsVariant(uri, width, height, frameRate, bandwidth);
         final score = height == null
             ? 100000
             : height > targetHeight
                 ? 10000 + height - targetHeight
                 : targetHeight - height;
-        // 同一分辨率下优先 30fps。对 API19 的软件解码而言，这仍是
-        // 1080p，但能显著减少每秒待解码帧数；如果只有 60fps，则照常选用。
-        final adjustedScore = score + (height == targetHeight && frameRate != null && frameRate > 30 ? 100 + frameRate : 0);
+        // 同一分辨率下优先 30fps，再优先较低码率。对 API19 的软件解码而言，
+        // 这仍是 1080p，但能减少每秒帧数和每秒需要处理的数据量；如果只有
+        // 60fps 或只有一个 1080p 档位，则仍然保持 1080p，不静默降到 720p。
+        final framePenalty = height == targetHeight && frameRate != null && frameRate > 30 ? 100000000 : 0;
+        final adjustedScore = score * 1000000000 + framePenalty + (bandwidth ?? 0);
         if (adjustedScore < selectedScore) {
           selected = candidate;
-          selectedScore = adjustedScore.toInt();
+          selectedScore = adjustedScore;
         }
         break;
       }
@@ -464,6 +467,7 @@ class _HlsVariant {
   final int? width;
   final int? height;
   final double? frameRate;
+  final int? bandwidth;
 
-  const _HlsVariant(this.uri, this.width, this.height, this.frameRate);
+  const _HlsVariant(this.uri, this.width, this.height, this.frameRate, this.bandwidth);
 }
