@@ -261,7 +261,7 @@ class LocalHlsProxy {
     // 播放列表刷新仍会回到上游，令牌恢复后自动切换到新清单。
     final cachedAt = lastManifestCacheAt;
     final currentCandidate = allCandidates.isEmpty ? null : allCandidates[startIndex];
-    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 2)) {
+    if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
       manifestCacheHits++;
       request.response
         ..statusCode = HttpStatus.ok
