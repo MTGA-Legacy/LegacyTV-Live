@@ -287,5 +287,6 @@ void main() {
     expect(proxy.diagnostics['lastVariantWidth'], 1920);
     expect(proxy.diagnostics['lastVariantHeight'], 1080);
     expect(proxy.diagnostics['lastVariantFrameRate'], 30);
+    expect(proxy.diagnostics['lastVariantBandwidth'], 2500000);
   });
 }

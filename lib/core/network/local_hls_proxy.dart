@@ -41,6 +41,7 @@ class LocalHlsProxy {
   int? lastVariantWidth;
   int? lastVariantHeight;
   double? lastVariantFrameRate;
+  int? lastVariantBandwidth;
   String? lastVariantQuality;
   int? lastMediaSequence;
   int? lastSegmentCount;
@@ -68,6 +69,7 @@ class LocalHlsProxy {
         'lastVariantWidth': lastVariantWidth,
         'lastVariantHeight': lastVariantHeight,
         'lastVariantFrameRate': lastVariantFrameRate,
+        'lastVariantBandwidth': lastVariantBandwidth,
         'lastVariantQuality': lastVariantQuality,
         'lastMediaSequence': lastMediaSequence,
         'lastSegmentCount': lastSegmentCount,
@@ -164,6 +166,7 @@ class LocalHlsProxy {
         lastVariantWidth = variant?.width;
         lastVariantHeight = variant?.height;
         lastVariantFrameRate = variant?.frameRate;
+        lastVariantBandwidth = variant?.bandwidth;
         lastVariantQuality = stream.quality.key;
         if (variant != null) {
           fetched = await _fetchManifest(variant.uri, stream);
@@ -216,6 +219,7 @@ class LocalHlsProxy {
           'variantWidth': lastVariantWidth,
           'variantHeight': lastVariantHeight,
           'variantFrameRate': lastVariantFrameRate,
+          'variantBandwidth': lastVariantBandwidth,
           'quality': stream.quality.key,
           'mediaSequence': lastMediaSequence,
           'segmentCount': lastSegmentCount,
