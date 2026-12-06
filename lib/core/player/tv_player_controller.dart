@@ -176,12 +176,16 @@ class TvPlayerController extends ChangeNotifier {
       // 不能要求先出现一次正值，否则“有声无画”永远不会被识别。
       _videoMetricsSupported =
           _videoMetricsSupported || metrics.containsKey('videoOutputFps') || metrics.containsKey('videoDecodeFps');
+      // 音频继续播放时 currentPosition 仍会增加，不能用位置停滞作为
+      // 视频无帧的前置条件；否则正好漏掉电视上最常见的“有声音、无画面”。
+      // 首帧已经渲染且音频也已启动后，连续多次采样都没有解码/输出帧，
+      // 才把它交给停滞恢复逻辑。
       final noVideoFrames = _videoMetricsSupported &&
           videoRendered &&
+          audioRendered &&
           videoDecodeFps <= 0 &&
           videoOutputFps <= 0 &&
-          !buffering &&
-          (positionAgeMs ?? 0) >= 3000;
+          !buffering;
       if (noVideoFrames) {
         _zeroVideoFpsSince ??= DateTime.now();
       } else {
