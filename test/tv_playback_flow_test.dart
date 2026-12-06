@@ -68,6 +68,21 @@ class _QueuedProvider extends _FakeProvider {
   }
 }
 
+class _DelayedProvider extends _FakeProvider {
+  final Completer<void> release = Completer<void>();
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
+    await release.future;
+    return TvStream(
+      url: 'https://live.example.test/refreshed.m3u8',
+      candidates: const ['https://live.example.test/refreshed.m3u8'],
+      source: 'bkliveinfo',
+      quality: quality,
+    );
+  }
+}
+
 void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -138,6 +153,34 @@ void main() {
     expect(identical(first, second), isTrue);
     await Future.wait([first, second]);
     expect(provider.streamRequests, 1);
+    store.dispose();
+  });
+
+  test('有效直播缓存先交给播放器，后台地址解析不阻塞首帧', () async {
+    final provider = _DelayedProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    const cachedStream = TvStream(
+      url: 'https://live.example.test/cached.m3u8',
+      candidates: ['https://live.example.test/cached.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    await TvPreferences.saveRecentRequest('test', 'cctv3', {
+      'savedAt': DateTime.now().toIso8601String(),
+      'stream': cachedStream.toJson(),
+    });
+
+    final resolving = store.resolveCurrent();
+    await Future<void>.delayed(Duration.zero);
+    expect(store.stream?.url, cachedStream.url);
+    expect(store.lastResolveResult, 'cached_pending');
+
+    provider.programs.complete(const []);
+    provider.release.complete();
+    await resolving;
+    expect(store.stream?.url, 'https://live.example.test/refreshed.m3u8');
+    expect(store.lastResolveResult, 'ok');
     store.dispose();
   });
 
