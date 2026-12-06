@@ -498,6 +498,7 @@ class _TvPageState extends State<TvPage> {
   }
 
   Widget _buildProgramPanel() {
+    final entries = _programEntries;
     return AnimatedPositioned(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOut,
@@ -522,9 +523,9 @@ class _TvPageState extends State<TvPage> {
               child: ListView.builder(
                 controller: _programScrollController,
                 itemExtent: 64,
-                itemCount: _programEntries.length,
+                itemCount: entries.length,
                 itemBuilder: (context, index) {
-                  final entry = _programEntries[index];
+                  final entry = entries[index];
                   final program = entry.program;
                   final selected = index == _programIndex;
                   final playing = program == store.currentProgram;
