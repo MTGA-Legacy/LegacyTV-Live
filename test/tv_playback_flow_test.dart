@@ -235,6 +235,18 @@ void main() {
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
           ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
+      } else if (path.endsWith('/fallback-master.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=2560x1440\n1440.m3u8\n');
+      } else if (path.endsWith('/1440.m3u8')) {
+        const height = '1440';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
       } else {
         request.response.statusCode = HttpStatus.notFound;
       }
@@ -288,5 +300,21 @@ void main() {
     expect(proxy.diagnostics['lastVariantHeight'], 1080);
     expect(proxy.diagnostics['lastVariantFrameRate'], 30);
     expect(proxy.diagnostics['lastVariantBandwidth'], 2500000);
+
+    // 目标清晰度不存在时仍要选择最接近的媒体档位，不能把 master 清单
+    // 原样交给 IJK。这个场景会让旧的 1 << 30 上限无法选中任何候选。
+    store.stream = TvStream(
+      url: '${root}fallback-master.m3u8',
+      candidates: ['${root}fallback-master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final fallbackRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final fallbackResponse = await fallbackRequest.close();
+    final fallbackPlaylist = await fallbackResponse.transform(utf8.decoder).join();
+    expect(fallbackResponse.statusCode, HttpStatus.ok);
+    final encodedFallback = RegExp(r'/hls\?url=([^\n]+)').firstMatch(fallbackPlaylist)!.group(1)!;
+    final decodedFallback = utf8.decode(base64Url.decode(encodedFallback + '=' * ((4 - encodedFallback.length % 4) % 4)));
+    expect(decodedFallback, endsWith('/1440.ts'));
   });
 }

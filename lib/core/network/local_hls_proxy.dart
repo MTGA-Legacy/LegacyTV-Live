@@ -371,7 +371,10 @@ class LocalHlsProxy {
   _HlsVariant? _firstVariant(String text, Uri base, TvQuality quality) {
     final lines = text.split(RegExp(r'\r?\n'));
     _HlsVariant? selected;
-    var selectedScore = 1 << 30;
+    // 不要用一个可能小于候选评分的固定上限。没有精确目标档位时，
+    // 分辨率距离会乘以 1e9；例如 1440p/720p 都可能超过 1 << 30，
+    // 结果会让 selected 保持为空，IJK 直接收到未拍平的 master 清单。
+    int? selectedScore;
     final targetHeight = quality == TvQuality.high ? 1080 : 720;
     for (var index = 0; index < lines.length; index++) {
       if (!lines[index].trim().startsWith('#EXT-X-STREAM-INF')) continue;
@@ -396,7 +399,8 @@ class LocalHlsProxy {
         // 60fps 或只有一个 1080p 档位，则仍然保持 1080p，不静默降到 720p。
         final framePenalty = height == targetHeight && frameRate != null && frameRate > 30 ? 100000000 : 0;
         final adjustedScore = score * 1000000000 + framePenalty + (bandwidth ?? 0);
-        if (adjustedScore < selectedScore) {
+        final bestScore = selectedScore;
+        if (bestScore == null || adjustedScore < bestScore) {
           selected = candidate;
           selectedScore = adjustedScore;
         }
