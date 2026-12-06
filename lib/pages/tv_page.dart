@@ -128,7 +128,8 @@ class _TvPageState extends State<TvPage> {
       return;
     }
     final current = store.currentProgram;
-    final index = current == null ? 0 : store.programs.indexOf(current);
+    final entries = _programEntries;
+    final index = current == null ? 0 : entries.indexWhere((entry) => entry.program == current);
     setState(() {
       _programIndex = index < 0 ? 0 : index;
       _programPanelVisible = true;
@@ -138,9 +139,10 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _selectProgram() {
-    if (store.programs.isEmpty) return;
-    final index = _programIndex.clamp(0, store.programs.length - 1).toInt();
-    final program = store.programs[index];
+    final entries = _programEntries;
+    if (entries.isEmpty) return;
+    final index = _programIndex.clamp(0, entries.length - 1).toInt();
+    final program = entries[index].program;
     setState(() => _programPanelVisible = false);
     unawaited(store.playProgram(program));
   }
@@ -155,7 +157,7 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _scrollProgramToSelection() {
-    if (!_programPanelVisible || !_programScrollController.hasClients || store.programs.isEmpty) return;
+    if (!_programPanelVisible || !_programScrollController.hasClients || _programEntries.isEmpty) return;
     const itemHeight = 64.0;
     final viewport = _programScrollController.position.viewportDimension;
     final target = (_programIndex * itemHeight) - (viewport - itemHeight) / 2;
@@ -167,7 +169,9 @@ class _TvPageState extends State<TvPage> {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowUp) {
       if (_programPanelVisible) {
-        setState(() => _programIndex = (_programIndex - 1 + store.programs.length) % store.programs.length);
+        final count = _programEntries.length;
+        if (count == 0) return KeyEventResult.handled;
+        setState(() => _programIndex = (_programIndex - 1 + count) % count);
         WidgetsBinding.instance.addPostFrameCallback((_) => _scrollProgramToSelection());
       } else if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex - 1 + store.channels.length) % store.channels.length);
@@ -179,7 +183,9 @@ class _TvPageState extends State<TvPage> {
     }
     if (key == LogicalKeyboardKey.arrowDown) {
       if (_programPanelVisible) {
-        setState(() => _programIndex = (_programIndex + 1) % store.programs.length);
+        final count = _programEntries.length;
+        if (count == 0) return KeyEventResult.handled;
+        setState(() => _programIndex = (_programIndex + 1) % count);
         WidgetsBinding.instance.addPostFrameCallback((_) => _scrollProgramToSelection());
       } else if (_panelVisible) {
         setState(() => _panelIndex = (_panelIndex + 1) % store.channels.length);
@@ -427,6 +433,22 @@ class _TvPageState extends State<TvPage> {
     return ((now.difference(start).inMilliseconds / end.difference(start).inMilliseconds).clamp(0.0, 1.0)).toDouble();
   }
 
+  /// 节目单允许 Provider 返回分组和子节目。播放器仍只接收一个
+  /// TvProgram，但电视列表把层级展平成可滚动的行，避免 children 只停留
+  /// 在缓存模型里而无法通过遥控器选择。
+  List<_ProgramEntry> get _programEntries {
+    final entries = <_ProgramEntry>[];
+    void append(List<TvProgram> programs, int depth) {
+      for (final program in programs) {
+        entries.add(_ProgramEntry(program, depth));
+        if (program.children.isNotEmpty) append(program.children, depth + 1);
+      }
+    }
+
+    append(store.programs, 0);
+    return entries;
+  }
+
   Widget _buildChannelPanel() {
     return AnimatedPositioned(
       duration: const Duration(milliseconds: 180),
@@ -500,9 +522,10 @@ class _TvPageState extends State<TvPage> {
               child: ListView.builder(
                 controller: _programScrollController,
                 itemExtent: 64,
-                itemCount: store.programs.length,
+                itemCount: _programEntries.length,
                 itemBuilder: (context, index) {
-                  final program = store.programs[index];
+                  final entry = _programEntries[index];
+                  final program = entry.program;
                   final selected = index == _programIndex;
                   final playing = program == store.currentProgram;
                   final time = program.start == null ? '--:--' : '${program.start!.hour.toString().padLeft(2, '0')}:${program.start!.minute.toString().padLeft(2, '0')}';
@@ -514,7 +537,10 @@ class _TvPageState extends State<TvPage> {
                       dense: true,
                       contentPadding: const EdgeInsets.symmetric(horizontal: 16),
                       leading: Text(time, style: TextStyle(color: selected ? Colors.black54 : Colors.white38, fontSize: 17)),
-                      title: Text(program.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: selected ? Colors.black : Colors.white, fontSize: 19, fontWeight: playing ? FontWeight.w600 : FontWeight.normal)),
+                      title: Padding(
+                        padding: EdgeInsets.only(left: entry.depth * 20.0),
+                        child: Text(program.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: selected ? Colors.black : Colors.white, fontSize: 19, fontWeight: playing ? FontWeight.w600 : FontWeight.normal)),
+                      ),
                       trailing: playing ? Icon(Icons.play_arrow_rounded, color: selected ? Colors.black : Colors.lightBlueAccent) : null,
                       onTap: () { setState(() => _programIndex = index); _selectProgram(); },
                     ),
@@ -528,4 +554,11 @@ class _TvPageState extends State<TvPage> {
       ),
     );
   }
+}
+
+class _ProgramEntry {
+  final TvProgram program;
+  final int depth;
+
+  const _ProgramEntry(this.program, this.depth);
 }

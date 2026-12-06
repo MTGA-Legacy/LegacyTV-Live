@@ -52,12 +52,20 @@ class TvStore extends ChangeNotifier {
   TvProgram? get currentProgram {
     if (isCatchup && selectedProgram != null) return selectedProgram;
     final now = DateTime.now();
-    for (final program in programs) {
+    final current = _findCurrentProgram(programs, now);
+    if (current != null) return current;
+    return programs.isEmpty ? null : programs.first;
+  }
+
+  TvProgram? _findCurrentProgram(List<TvProgram> entries, DateTime now) {
+    for (final program in entries) {
       final start = program.start;
       final end = program.end;
       if (start != null && end != null && !now.isBefore(start) && now.isBefore(end)) return program;
+      final nested = _findCurrentProgram(program.children, now);
+      if (nested != null) return nested;
     }
-    return programs.isEmpty ? null : programs.first;
+    return null;
   }
 
   bool get isCatchup => stream?.catchup ?? false;

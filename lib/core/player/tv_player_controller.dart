@@ -95,7 +95,9 @@ class TvPlayerController extends ChangeNotifier {
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
   /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；因此同时
   /// 使用位置停滞和原生视频输出帧率停滞两个信号。
-  bool get audioVideoStalled => audioRendered && videoRendered && (videoStalled || videoOutputStalled) && !buffering;
+  // 位置停滞代表音频时钟还在走、视频时间轴没有推进；它和底层帧率为零
+  // 是两种不同证据，分别用于区分“有声无画”和纯视频解码停滞。
+  bool get audioVideoStalled => audioRendered && videoRendered && videoStalled && !buffering;
   bool get videoMetricsSupported => _videoMetricsSupported;
   bool get videoOutputStalled =>
       _videoMetricsSupported &&
@@ -256,11 +258,12 @@ class TvPlayerController extends ChangeNotifier {
       notifyListeners();
       await refreshStream?.call();
       if (generation == _generation) {
-        // TvStore 在刷新成功后会通知页面重建播放器。不要在这里把刚
-        // 请求到的新地址覆盖成 error；失败时由 Store 保留旧流并继续重试。
+        // TvStore 在刷新成功后会通知页面重建播放器。地址请求完成时新
+        // 播放任务通常还没有首帧，不能用 rendered=false 把正常恢复判成
+        // error；后续 play() 的起播 watchdog 会统一判断真正的失败。
         DiagnosticsStore.record('video_stall_refresh_requested', {});
-        if (!rendered && !_refreshRecoveryInFlight) {
-          _setError('视频画面停滞，等待重新连接', null, null);
+        if (generation == _generation && !_disposed && !rendered) {
+          _startRecoveryWatchdog(generation, '视频画面停滞，重新连接超时');
         }
       }
     } catch (error, stack) {
@@ -412,6 +415,15 @@ class TvPlayerController extends ChangeNotifier {
     });
   }
 
+  void _startRecoveryWatchdog(int generation, String message) {
+    _watchdog?.cancel();
+    _watchdog = Timer(const Duration(seconds: 18), () {
+      if (!_disposed && generation == _generation && !rendered && !_refreshRecoveryInFlight) {
+        _setError(message, null, null);
+      }
+    });
+  }
+
   Future<void> _tryNextCandidate(int generation, String message, [Object? error, StackTrace? stack]) async {
     if (_fallbackInFlight || generation != _generation || _disposed) return;
     final stream = _activeStream;
@@ -440,10 +452,12 @@ class TvPlayerController extends ChangeNotifier {
         });
         try {
           await refreshStream!.call();
-          // Store 成功刷新后会触发新的 play() 并递增 generation。只有没有
-          // 新播放任务接管时，才把本次恢复标记为失败。
-          if (generation == _generation && !_disposed && !rendered) {
-            _setError(message, error, stack);
+          // Store 成功刷新后会通知页面启动新的 play()，但地址请求完成时
+          // 新播放器通常还没有首帧。不要在这里提前置 error，交给起播
+          // watchdog 和下一轮地址刷新判断真正失败。
+          if (generation == _generation && !_disposed) {
+            notifyListeners();
+            if (!rendered) _startRecoveryWatchdog(generation, message);
           }
         } catch (refreshError, refreshStack) {
           if (generation == _generation && !_disposed) {
