@@ -207,8 +207,11 @@ void main() {
     final response = await request.close();
     final playlist = await response.transform(utf8.decoder).join();
     expect(response.statusCode, HttpStatus.ok);
-    expect(playlist, contains('/720.ts'));
-    expect(playlist, isNot(contains('/1080.ts')));
+    expect(playlist, contains('/hls?url='));
+    final encodedStandard = RegExp(r'/hls\?url=([^\n]+)').firstMatch(playlist)!.group(1)!;
+    final decodedStandard = utf8.decode(base64Url.decode(encodedStandard + '=' * ((4 - encodedStandard.length % 4) % 4)));
+    expect(decodedStandard, endsWith('/720.ts'));
+    expect(decodedStandard, isNot(endsWith('/1080.ts')));
     expect(proxy.diagnostics['lastCandidateIndex'], 1);
     expect(proxy.diagnostics['lastCandidateSuccess'], isTrue);
 
@@ -222,6 +225,9 @@ void main() {
     final highResponse = await highRequest.close();
     final highPlaylist = await highResponse.transform(utf8.decoder).join();
     expect(highResponse.statusCode, HttpStatus.ok);
-    expect(highPlaylist, contains('/1080.ts'));
+    expect(highPlaylist, contains('/hls?url='));
+    final encodedHigh = RegExp(r'/hls\?url=([^\n]+)').firstMatch(highPlaylist)!.group(1)!;
+    final decodedHigh = utf8.decode(base64Url.decode(encodedHigh + '=' * ((4 - encodedHigh.length % 4) % 4)));
+    expect(decodedHigh, endsWith('/1080.ts'));
   });
 }
