@@ -76,6 +76,11 @@ class TvPlayerController extends ChangeNotifier {
   Future<void>? _streamResetFuture;
   DateTime? _lastRefreshRecoveryAt;
 
+  // API28 ARM64 虚拟机实测 HLS 首次输入探测约需 21 秒：清单和首个
+  // 分片已经成功后，IJK 仍要等待足够数据才能创建 H.264/AAC 解码器。
+  // 18 秒 watchdog 会在解码器刚启动前误重置播放器。
+  static const _prepareWatchdogDuration = Duration(seconds: 35);
+
   String get decoderMode => 'software';
   bool get hardwareDecodeEnabled => false;
   bool get hardwareDecodeFallback => false;
@@ -126,6 +131,7 @@ class TvPlayerController extends ChangeNotifier {
     if (mediaFailures > 0 && (mediaStatus == 401 || mediaStatus == 403)) return 'cdn_media_forbidden';
     if (audioVideoStalled) return 'audio_video_stalled';
     if (videoOutputStalled) return 'video_decode_stalled';
+    if (state == TvPlaybackState.loading && !rendered) return buffering ? 'network_buffering' : 'player_starting';
     if (state == TvPlaybackState.loading && buffering) return 'network_buffering';
     if (videoStalled && buffering) return 'network_buffering';
     if (videoStalled) return 'video_decode_stalled';
@@ -427,14 +433,14 @@ class TvPlayerController extends ChangeNotifier {
 
   void _startPrepareWatchdog(int generation) {
     _watchdog?.cancel();
-    _watchdog = Timer(const Duration(seconds: 18), () {
+    _watchdog = Timer(_prepareWatchdogDuration, () {
       if (!_disposed && generation == _generation && !rendered) unawaited(_tryNextCandidate(generation, '起播超时'));
     });
   }
 
   void _startRecoveryWatchdog(int generation, String message) {
     _watchdog?.cancel();
-    _watchdog = Timer(const Duration(seconds: 18), () {
+    _watchdog = Timer(_prepareWatchdogDuration, () {
       if (!_disposed && generation == _generation && !rendered && !_refreshRecoveryInFlight) {
         _setError(message, null, null);
       }
