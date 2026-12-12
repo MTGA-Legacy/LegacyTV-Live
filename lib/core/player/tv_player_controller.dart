@@ -56,7 +56,10 @@ class TvPlayerController extends ChangeNotifier {
   int? seekLoadDurationMs;
   bool _videoMetricsSupported = false;
   int maxBufferBytes = 12 * 1024 * 1024;
-  String codecTuning = 'skip_loop_filter=nonref;fast=1;threads=2';
+  // 这个 IJK/FFmpeg 构建不接受 skip_loop_filter=nonref；下发后会在
+  // avformat_find_stream_info 阶段直接拒绝 H.264 视频轨，表现为有地址、
+  // 有分片但永远没有首帧。保留构建实际支持的轻量调优项。
+  String codecTuning = 'fast=1;threads=2;framedrop=1';
   int _lastProxyMediaFailures = 0;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
@@ -508,7 +511,7 @@ class TvPlayerController extends ChangeNotifier {
     // fast 和两路解码线程减少 FFmpeg 软件解码的无效工作，仍然关闭硬解。
     final highQuality = quality == TvQuality.high;
     maxBufferBytes = highQuality ? 12 * 1024 * 1024 : 6 * 1024 * 1024;
-    codecTuning = 'skip_loop_filter=nonref;fast=1;threads=2';
+    codecTuning = 'fast=1;threads=2;framedrop=1';
     final options = FijkOption()
       ..setHostOption('request-screen-on', 1)
       // 央视频媒体清单已经由本地代理拍平；降低探测窗口可以避免老电视
@@ -527,10 +530,9 @@ class TvPlayerController extends ChangeNotifier {
       ..setPlayerOption('infbuf', 0)
       // 允许软件解码器在落后时丢弃可恢复帧，优先保持音视频时钟继续走。
       ..setPlayerOption('framedrop', 1)
-      ..setCodecOption('skip_loop_filter', 'nonref')
-      // 不使用 skip_frame=nonref。它会丢掉大量非参考帧，在部分 API19
-      // FFmpeg 构建上会表现为 1080p 首帧后长期无输出；用 framedrop 控制
-      // 追赶直播延迟即可，保持目标分辨率和画面连续性。
+      // 不设置 skip_loop_filter/skip_frame。当前随包 IJK 的 FFmpeg 选项
+      // 解析器不接受 nonref 字符串；用 framedrop 控制追赶直播延迟，
+      // 保持目标分辨率和画面连续性。
       ..setCodecOption('fast', 1)
       ..setCodecOption('threads', 2)
       ..setPlayerOption('mediacodec', 0)

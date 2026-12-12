@@ -26,6 +26,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _selectedIndex = 0;
   String? _notice;
   Timer? _noticeTimer;
+  DateTime? _lastBackAt;
   TvStore get store => widget.store;
   TvPlayerController get player => widget.player;
 
@@ -72,10 +73,18 @@ class _SettingsPageState extends State<SettingsPage> {
         key == LogicalKeyboardKey.browserBack ||
         key == LogicalKeyboardKey.backspace ||
         key == LogicalKeyboardKey.arrowLeft) {
-      Navigator.of(context).pop();
+      _popOnce();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
+  }
+
+  void _popOnce() {
+    final now = DateTime.now();
+    final lastBack = _lastBackAt;
+    if (lastBack != null && now.difference(lastBack) < const Duration(milliseconds: 250)) return;
+    _lastBackAt = now;
+    if (mounted && Navigator.of(context).canPop()) Navigator.of(context).pop();
   }
 
   void _moveSelection(int delta) {
@@ -136,7 +145,7 @@ class _SettingsPageState extends State<SettingsPage> {
         // 两条路径都只返回电视页这一层，不会穿透到根页面退出应用。
         canPop: false,
         onPopInvoked: (didPop) {
-          if (!didPop && Navigator.of(context).canPop()) Navigator.of(context).pop();
+          if (!didPop) _popOnce();
         },
         child: Scaffold(
         backgroundColor: const Color(0xff101010),
