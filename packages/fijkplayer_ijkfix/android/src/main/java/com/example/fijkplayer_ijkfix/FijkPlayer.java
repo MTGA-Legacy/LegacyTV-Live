@@ -568,6 +568,22 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             stopPositionPolling();
             handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
             result.success(null);
+        } else if (call.method.equals("getVideoMetrics")) {
+            Map<String, Object> metrics = new HashMap<>();
+            metrics.put("videoDecodeFps", mIjkMediaPlayer.getVideoDecodeFramesPerSecond());
+            metrics.put("videoOutputFps", mIjkMediaPlayer.getVideoOutputFramesPerSecond());
+            metrics.put("videoCachedDurationMs", mIjkMediaPlayer.getVideoCachedDuration());
+            metrics.put("audioCachedDurationMs", mIjkMediaPlayer.getAudioCachedDuration());
+            // Expose counters that distinguish a slow network from a software
+            // decoder that is dropping or failing to output video frames.
+            metrics.put("videoCachedBytes", mIjkMediaPlayer.getVideoCachedBytes());
+            metrics.put("audioCachedBytes", mIjkMediaPlayer.getAudioCachedBytes());
+            metrics.put("videoCachedPackets", mIjkMediaPlayer.getVideoCachedPackets());
+            metrics.put("audioCachedPackets", mIjkMediaPlayer.getAudioCachedPackets());
+            metrics.put("dropFrameRate", mIjkMediaPlayer.getDropFrameRate());
+            metrics.put("videoDecoder", mIjkMediaPlayer.getVideoDecoder());
+            metrics.put("seekLoadDurationMs", mIjkMediaPlayer.getSeekLoadDuration());
+            result.success(metrics);
         } else if (call.method.equals("getCurrentPosition")) {
             long pos = mIjkMediaPlayer.getCurrentPosition();
             result.success(pos);

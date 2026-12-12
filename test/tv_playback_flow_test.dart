@@ -1,0 +1,391 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:legacytv_live/core/network/local_hls_proxy.dart';
+import 'package:legacytv_live/core/settings/preferences.dart';
+import 'package:legacytv_live/core/tv/models.dart';
+import 'package:legacytv_live/core/tv/tv_store.dart';
+
+class _FakeProvider implements TvProvider {
+  final Completer<List<TvProgram>> programs = Completer<List<TvProgram>>();
+  final Completer<void> programsStarted = Completer<void>();
+  int streamRequests = 0;
+  bool returnEmpty = false;
+
+  @override
+  String get id => 'test';
+
+  @override
+  String get title => '测试';
+
+  @override
+  Future<List<TvChannel>> listChannels() async => const [];
+
+  @override
+  Future<TvStream?> resolveStream(TvChannel channel, {TvQuality quality = TvQuality.high}) async {
+    streamRequests++;
+    if (returnEmpty) return null;
+    return TvStream(
+      url: 'https://live.example.test/stream-$streamRequests.m3u8',
+      candidates: ['https://live.example.test/stream-$streamRequests.m3u8'],
+      source: 'bkliveinfo',
+      quality: quality,
+    );
+  }
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) => resolveStream(channel, quality: quality);
+
+  @override
+  Future<List<TvProgram>> listPrograms(TvChannel channel, DateTime date) {
+    if (!programsStarted.isCompleted) programsStarted.complete();
+    return programs.future;
+  }
+}
+
+class _QueuedProvider extends _FakeProvider {
+  final Completer<void> firstRequestStarted = Completer<void>();
+  final Completer<void> releaseFirstRequest = Completer<void>();
+  final requestedChannels = <String>[];
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
+    requestedChannels.add(channel.id);
+    if (requestedChannels.length == 1) {
+      firstRequestStarted.complete();
+      await releaseFirstRequest.future;
+    }
+    return TvStream(
+      url: 'https://live.example.test/${channel.id}.m3u8',
+      candidates: ['https://live.example.test/${channel.id}.m3u8'],
+      source: 'bkliveinfo',
+      quality: quality,
+    );
+  }
+}
+
+class _DelayedProvider extends _FakeProvider {
+  final Completer<void> release = Completer<void>();
+
+  @override
+  Future<TvStream?> resolveStreamAt(TvChannel channel, DateTime? playbackTime, {TvQuality quality = TvQuality.high}) async {
+    await release.future;
+    return TvStream(
+      url: 'https://live.example.test/refreshed.m3u8',
+      candidates: const ['https://live.example.test/refreshed.m3u8'],
+      source: 'bkliveinfo',
+      quality: quality,
+    );
+  }
+}
+
+void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await TvPreferences.init();
+  });
+
+  test('直播地址不等待节目单，令牌续期不要求重建播放器', () async {
+    final provider = _FakeProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(
+        id: 'cctv3',
+        name: 'CCTV-3',
+        cnlid: 'cctv3',
+        channelNumber: 3,
+      );
+    final programsLoaded = Completer<void>();
+    store.addListener(() {
+      if (store.programs.isNotEmpty && !programsLoaded.isCompleted) programsLoaded.complete();
+    });
+
+    final firstResolve = store.resolveCurrent();
+    await provider.programsStarted.future;
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final playbackReadyBeforePrograms = store.stream != null && !store.resolving;
+    expect(provider.programs.isCompleted, isFalse);
+    expect(store.streamNeedsRestart, isTrue);
+    store.consumeStreamRestart();
+
+    await store.resolveCurrent();
+    expect(store.stream?.url, 'https://live.example.test/stream-2.m3u8');
+    expect(store.streamNeedsRestart, isFalse);
+
+    provider.programs.complete(const [TvProgram(title: '测试节目')]);
+    await firstResolve;
+    await programsLoaded.future;
+    expect(playbackReadyBeforePrograms, isTrue);
+    expect(store.programs.single.title, '测试节目');
+    store.dispose();
+  });
+
+  test('最近成功请求不会跨清晰度复用', () async {
+    final provider = _FakeProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    const cachedStream = TvStream(
+      url: 'https://live.example.test/high.m3u8',
+      expiresAt: null,
+      quality: TvQuality.high,
+    );
+    await TvPreferences.saveRecentRequest('test', 'cctv3', {
+      'savedAt': DateTime.now().toIso8601String(),
+      'stream': cachedStream.toJson(),
+    });
+    TvPreferences.quality = TvQuality.standard;
+    provider.returnEmpty = true;
+    await store.resolveCurrent();
+    expect(store.lastResolveResult, 'empty');
+    expect(store.stream, isNull);
+    store.dispose();
+  });
+
+  test('同一地址解析请求合并，避免刷新与播放器恢复并发打爆令牌', () async {
+    final provider = _FakeProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    final first = store.resolveCurrent();
+    final second = store.resolveCurrent();
+    expect(identical(first, second), isTrue);
+    await Future.wait([first, second]);
+    expect(provider.streamRequests, 1);
+    store.dispose();
+  });
+
+  test('有效直播缓存先交给播放器，后台地址解析不阻塞首帧', () async {
+    final provider = _DelayedProvider();
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'cctv3', name: 'CCTV-3', cnlid: 'cctv3', channelNumber: 3);
+    const cachedStream = TvStream(
+      url: 'https://live.example.test/cached.m3u8',
+      candidates: ['https://live.example.test/cached.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    await TvPreferences.saveRecentRequest('test', 'cctv3', {
+      'savedAt': DateTime.now().toIso8601String(),
+      'stream': cachedStream.toJson(),
+    });
+
+    final resolving = store.resolveCurrent();
+    await Future<void>.delayed(Duration.zero);
+    expect(store.stream?.url, cachedStream.url);
+    expect(store.lastResolveResult, 'cached_pending');
+
+    provider.programs.complete(const []);
+    provider.release.complete();
+    await resolving;
+    expect(store.stream?.url, 'https://live.example.test/refreshed.m3u8');
+    expect(store.lastResolveResult, 'ok');
+    store.dispose();
+  });
+
+  test('切台时会丢弃队列中尚未开始的旧频道解析', () async {
+    final provider = _QueuedProvider();
+    const firstChannel = TvChannel(id: 'first', name: '第一台', cnlid: 'first', channelNumber: 1);
+    const secondChannel = TvChannel(id: 'second', name: '第二台', cnlid: 'second', channelNumber: 2);
+    final store = TvStore(provider: provider)
+      ..channels = const [firstChannel, secondChannel]
+      ..current = firstChannel;
+
+    final first = store.resolveCurrent();
+    await provider.firstRequestStarted.future;
+    final queuedOld = store.resolveCurrent(force: true);
+    final switched = store.select(secondChannel);
+    provider.releaseFirstRequest.complete();
+    await Future.wait([first, queuedOld, switched]);
+
+    expect(provider.requestedChannels, ['first', 'second']);
+    expect(store.current, secondChannel);
+    expect(store.stream?.url, 'https://live.example.test/second.m3u8');
+    store.dispose();
+  });
+
+  test('本地 HLS 地址保持固定并在请求时使用最新直播清单', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final upstreamRoot = 'http://127.0.0.1:${upstream.port}/channel/';
+    upstream.listen((request) {
+      final name = request.uri.pathSegments.last;
+      final segment = name == 'query.m3u8' ? '${name.replaceFirst('.m3u8', '.ts')}' : '${name.replaceFirst('.m3u8', '.ts')}?token=$name';
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+        ..write('#EXTM3U\n#EXTINF:5,\n$segment\n');
+      request.response.close();
+    });
+
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(url: '${upstreamRoot}first.m3u8?auth=one', source: 'bkliveinfo');
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    await proxy.start();
+    final fixedPlaylistUrl = proxy.playlistUrl!;
+
+    Future<String> readPlaylist() async {
+      final request = await client.getUrl(Uri.parse(fixedPlaylistUrl));
+      final response = await request.close();
+      return response.transform(utf8.decoder).join();
+    }
+
+    final first = await readPlaylist();
+    expect(first, contains('/hls?url='));
+    final firstMediaUrl = RegExp(r'http://127\.0\.0\.1:\d+/hls\?url=[^\s]+').firstMatch(first)!.group(0)!;
+    final firstMediaRequest = await client.getUrl(Uri.parse(firstMediaUrl));
+    final firstMediaResponse = await firstMediaRequest.close();
+    expect(firstMediaResponse.statusCode, HttpStatus.ok);
+    expect(await firstMediaResponse.transform(utf8.decoder).join(), contains('#EXTM3U'));
+
+    store.stream = TvStream(url: '${upstreamRoot}query.m3u8?auth=one', source: 'bkliveinfo');
+    final inheritedQuery = await readPlaylist();
+    expect(inheritedQuery, contains('/hls?url='));
+
+    store.stream = TvStream(url: '${upstreamRoot}second.m3u8?auth=two', source: 'bkliveinfo');
+    final second = await readPlaylist();
+    expect(proxy.playlistUrl, fixedPlaylistUrl);
+    expect(second, contains('/hls?url='));
+  });
+
+  test('备用候选锁定并按清晰度选择 master 清单档位', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final root = 'http://127.0.0.1:${upstream.port}/';
+    upstream.listen((request) {
+      final path = request.uri.path;
+      if (path.endsWith('/bad.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.badGateway
+          ..write('bad');
+      } else if (path == '/master.m3u8') {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60\n1080-60.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30\n1080-30.m3u8\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720.m3u8\n');
+      } else if (path.endsWith('/inline-master.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30,URI="inline-1080.m3u8"\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,URI="inline-720.m3u8"\n');
+      } else if (path.endsWith('/inline-1080.m3u8') || path.endsWith('/inline-720.m3u8')) {
+        final height = path.endsWith('/inline-720.m3u8') ? '720' : '1080';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\ninline-$height.ts\n');
+      } else if (path.endsWith('/1080-60.m3u8') || path.endsWith('/1080-30.m3u8') || path.endsWith('/720.m3u8')) {
+        final height = path.endsWith('/720.m3u8') ? '720' : '1080';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
+      } else if (path.endsWith('/fallback-master.m3u8')) {
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=2560x1440\n1440.m3u8\n');
+      } else if (path.endsWith('/1440.m3u8')) {
+        const height = '1440';
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('application', 'vnd.apple.mpegurl')
+          ..write('#EXTM3U\n#EXTINF:5,\n$height.ts\n');
+      } else {
+        request.response.statusCode = HttpStatus.notFound;
+      }
+      request.response.close();
+    });
+
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(
+        url: '${root}bad.m3u8',
+        candidates: ['${root}bad.m3u8', '${root}master.m3u8'],
+        source: 'bkliveinfo',
+        quality: TvQuality.standard,
+      );
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    await proxy.start();
+
+    final request = await client.getUrl(Uri.parse(proxy.playlistUrlFor(1)!));
+    final response = await request.close();
+    final playlist = await response.transform(utf8.decoder).join();
+    expect(response.statusCode, HttpStatus.ok);
+    expect(playlist, contains('/hls?url='));
+    final encodedStandard = RegExp(r'/hls\?url=([^\n]+)').firstMatch(playlist)!.group(1)!;
+    final decodedStandard = utf8.decode(base64Url.decode(encodedStandard + '=' * ((4 - encodedStandard.length % 4) % 4)));
+    expect(decodedStandard, endsWith('/720.ts'));
+    expect(decodedStandard, isNot(endsWith('/1080.ts')));
+    expect(proxy.diagnostics['lastCandidateIndex'], 1);
+    expect(proxy.diagnostics['lastCandidateSuccess'], isTrue);
+
+    store.stream = TvStream(
+      url: '${root}master.m3u8',
+      candidates: ['${root}master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final highRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final highResponse = await highRequest.close();
+    final highPlaylist = await highResponse.transform(utf8.decoder).join();
+    expect(highResponse.statusCode, HttpStatus.ok);
+    expect(highPlaylist, contains('/hls?url='));
+    final encodedHigh = RegExp(r'/hls\?url=([^\n]+)').firstMatch(highPlaylist)!.group(1)!;
+    final decodedHigh = utf8.decode(base64Url.decode(encodedHigh + '=' * ((4 - encodedHigh.length % 4) % 4)));
+    expect(decodedHigh, endsWith('/1080.ts'));
+    expect(proxy.diagnostics['lastVariantWidth'], 1920);
+    expect(proxy.diagnostics['lastVariantHeight'], 1080);
+    expect(proxy.diagnostics['lastVariantFrameRate'], 30);
+    expect(proxy.diagnostics['lastVariantBandwidth'], 2500000);
+
+    store.stream = TvStream(
+      url: '${root}inline-master.m3u8',
+      candidates: ['${root}inline-master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final inlineRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final inlineResponse = await inlineRequest.close();
+    final inlinePlaylist = await inlineResponse.transform(utf8.decoder).join();
+    expect(inlineResponse.statusCode, HttpStatus.ok);
+    final encodedInline = RegExp(r'/hls\?url=([^\n]+)').firstMatch(inlinePlaylist)!.group(1)!;
+    final decodedInline = utf8.decode(base64Url.decode(encodedInline + '=' * ((4 - encodedInline.length % 4) % 4)));
+    expect(decodedInline, endsWith('/inline-1080.ts'));
+    expect(proxy.diagnostics['lastVariantHeight'], 1080);
+
+    // 目标清晰度不存在时仍要选择最接近的媒体档位，不能把 master 清单
+    // 原样交给 IJK。这个场景会让旧的 1 << 30 上限无法选中任何候选。
+    store.stream = TvStream(
+      url: '${root}fallback-master.m3u8',
+      candidates: ['${root}fallback-master.m3u8'],
+      source: 'bkliveinfo',
+      quality: TvQuality.high,
+    );
+    final fallbackRequest = await client.getUrl(Uri.parse(proxy.playlistUrlFor(0)!));
+    final fallbackResponse = await fallbackRequest.close();
+    final fallbackPlaylist = await fallbackResponse.transform(utf8.decoder).join();
+    expect(fallbackResponse.statusCode, HttpStatus.ok);
+    final encodedFallback = RegExp(r'/hls\?url=([^\n]+)').firstMatch(fallbackPlaylist)!.group(1)!;
+    final decodedFallback = utf8.decode(base64Url.decode(encodedFallback + '=' * ((4 - encodedFallback.length % 4) % 4)));
+    expect(decodedFallback, endsWith('/1440.ts'));
+  });
+}
