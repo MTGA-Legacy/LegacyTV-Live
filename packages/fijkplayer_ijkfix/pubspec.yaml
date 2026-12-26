@@ -1,5 +1,5 @@
 name: fijkplayer_ijkfix
-description: LegacyTV Live 的 Android IJK/FFmpeg 播放桥接。
+description: LegacyTV Live 的 Android LibVLC 播放桥接。
 version: 0.0.12
 publish_to: none
 

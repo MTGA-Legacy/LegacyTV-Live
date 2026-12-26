@@ -11,10 +11,7 @@ import '../debug/diagnostics.dart';
 
 enum TvPlaybackState { idle, loading, playing, completed, error }
 
-/// Android 4.4 播放控制器。
-///
-/// 只保留 IJK/FFmpeg 软件解码路径。播放器选项集中在这里，页面不需要知道
-/// mediacodec、缓冲或原生状态细节；以后替换内核时也只改这一层。
+/// 统一管理 Android 电视上的 LibVLC 软件解码和播放恢复。
 class TvPlayerController extends ChangeNotifier {
   final LocalHlsProxy? hlsProxy;
   final Future<void> Function()? refreshStream;
@@ -39,23 +36,20 @@ class TvPlayerController extends ChangeNotifier {
   DateTime? _zeroVideoFpsSince;
   DateTime? _playRequestedAt;
   int? firstVideoFrameDelayMs;
-  double videoDecodeFps = 0;
-  double videoOutputFps = 0;
+  double? videoDecodeFps;
+  double? videoOutputFps;
+  int? videoDecodedFrames;
+  int? videoDisplayedFrames;
+  int? videoLostFrames;
   int? videoCachedDurationMs;
   int? audioCachedDurationMs;
   int? videoCachedBytes;
   int? audioCachedBytes;
   int? videoCachedPackets;
   int? audioCachedPackets;
-  double dropFrameRate = 0;
+  double? dropFrameRate;
   int? videoDecoder;
   int? seekLoadDurationMs;
-  bool _videoMetricsSupported = false;
-  int maxBufferBytes = 12 * 1024 * 1024;
-  // 这个 IJK/FFmpeg 构建不接受 skip_loop_filter=nonref；下发后会在
-  // avformat_find_stream_info 阶段直接拒绝 H.264 视频轨，表现为有地址、
-  // 有分片但永远没有首帧。保留构建实际支持的轻量调优项。
-  String codecTuning = 'fast=1;threads=2;framedrop=1';
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
   String? _lastNativeEvent;
@@ -70,18 +64,19 @@ class TvPlayerController extends ChangeNotifier {
   bool _mutedForBackground = false;
   DateTime? _lastRefreshRecoveryAt;
 
-  // API28 ARM64 虚拟机实测 HLS 首次输入探测约需 21 秒：清单和首个
-  // 分片已经成功后，IJK 仍要等待足够数据才能创建 H.264/AAC 解码器。
-  // 18 秒 watchdog 会在解码器刚启动前误重置播放器。
+  // 起播还要等清单、媒体分片和首个视频关键帧，为慢设备留出时间。
   static const _prepareWatchdogDuration = Duration(seconds: 35);
 
+  String get playerBackend => 'libvlc';
+  int get networkCachingMs => 1500;
+  String get codecTuning => 'FFmpeg 软件解码 2 线程';
   String get decoderMode => 'software';
   bool get hardwareDecodeEnabled => false;
   bool get hardwareDecodeFallback => false;
   bool get backgroundPaused => _backgroundPaused;
   int get attempt => _generation;
   Duration get currentPosition => _acceptEvents ? player.currentPos : Duration.zero;
-  Duration get bufferPosition => _acceptEvents ? player.bufferPos : Duration.zero;
+  Duration? get bufferPosition => _acceptEvents && player.hasBufferPosition ? player.bufferPos : null;
   int get bufferPercent => _acceptEvents ? player.bufferPercent : 0;
   bool get buffering => _acceptEvents && (player.isBuffering || _bufferingState);
   bool get audioRendered => _acceptEvents && player.value.audioRenderStart;
@@ -96,10 +91,7 @@ class TvPlayerController extends ChangeNotifier {
   }
   int? get bufferingAgeMs => _bufferingSince == null ? null : DateTime.now().difference(_bufferingSince!).inMilliseconds;
   bool get videoStalled => state == TvPlaybackState.playing && videoRendered && positionAgeMs != null && positionAgeMs! >= 3000;
-  /// 旧版 IJK 的 currentPosition 在音频继续输出时可能仍会推进；因此同时
-  /// 使用位置停滞和原生视频输出帧率停滞两个信号。
-  // 位置停滞代表音频时钟还在走、视频时间轴没有推进；它和底层帧率为零
-  // 是两种不同证据，分别用于区分“有声无画”和纯视频解码停滞。
+  // 播放时钟和原生视频输出帧率分别采样。
   bool get audioVideoStalled =>
       audioRendered &&
       videoRendered &&
@@ -107,10 +99,10 @@ class TvPlayerController extends ChangeNotifier {
       !buffering &&
       // 原生指标可用且视频输出帧率为零时，归类为解码停滞；只有
       // 没有帧率指标或仍有视频输出时，才归类为音频继续而视频位置不动。
-      (!_videoMetricsSupported || videoDecodeFps > 0 || videoOutputFps > 0);
-  bool get videoMetricsSupported => _videoMetricsSupported;
+      (!videoMetricsSupported || videoDecodeFps! > 0 || videoOutputFps! > 0);
+  bool get videoMetricsSupported => videoDecodeFps != null && videoOutputFps != null;
   bool get videoOutputStalled =>
-      _videoMetricsSupported &&
+      videoMetricsSupported &&
       _zeroVideoFpsSince != null &&
       DateTime.now().difference(_zeroVideoFpsSince!) >= const Duration(seconds: 6);
   int? get videoFpsStallAgeMs => _zeroVideoFpsSince == null ? null : DateTime.now().difference(_zeroVideoFpsSince!).inMilliseconds;
@@ -158,9 +150,7 @@ class TvPlayerController extends ChangeNotifier {
       DiagnosticsStore.record('buffer_percent', {'percent': percent});
     });
     _metricsTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_sampleVideoMetrics()));
-    // 选项会在每次真正准备播放前由 _prepareCandidate 下发。启动阶段
-    // 不必先等待 IJK 原生对象完成同一组选项的初始化，否则老电视会在
-    // 页面显示前额外等待一次；播放器方法本身会等待 native setup。
+    // 每次准备播放时下发媒体选项，页面可先显示。
   }
 
   bool autoRetry = true;
@@ -178,29 +168,28 @@ class TvPlayerController extends ChangeNotifier {
     try {
       final metrics = await player.getVideoMetrics();
       if (!_acceptEvents || generation != _generation) return;
-      videoDecodeFps = (metrics['videoDecodeFps'] as num?)?.toDouble() ?? 0;
-      videoOutputFps = (metrics['videoOutputFps'] as num?)?.toDouble() ?? 0;
+      videoDecodeFps = (metrics['videoDecodeFps'] as num?)?.toDouble();
+      videoOutputFps = (metrics['videoOutputFps'] as num?)?.toDouble();
+      videoDecodedFrames = (metrics['videoDecodedFrames'] as num?)?.toInt();
+      videoDisplayedFrames = (metrics['videoDisplayedFrames'] as num?)?.toInt();
+      videoLostFrames = (metrics['videoLostFrames'] as num?)?.toInt();
       videoCachedDurationMs = (metrics['videoCachedDurationMs'] as num?)?.toInt();
       audioCachedDurationMs = (metrics['audioCachedDurationMs'] as num?)?.toInt();
       videoCachedBytes = (metrics['videoCachedBytes'] as num?)?.toInt();
       audioCachedBytes = (metrics['audioCachedBytes'] as num?)?.toInt();
       videoCachedPackets = (metrics['videoCachedPackets'] as num?)?.toInt();
       audioCachedPackets = (metrics['audioCachedPackets'] as num?)?.toInt();
-      dropFrameRate = (metrics['dropFrameRate'] as num?)?.toDouble() ?? 0;
+      dropFrameRate = (metrics['dropFrameRate'] as num?)?.toDouble();
       videoDecoder = (metrics['videoDecoder'] as num?)?.toInt();
       seekLoadDurationMs = (metrics['seekLoadDurationMs'] as num?)?.toInt();
-      // 以返回字段判断接口是否存在；帧率为 0 本身正是解码停滞的重要证据，
-      // 不能要求先出现一次正值，否则“有声无画”永远不会被识别。
-      _videoMetricsSupported =
-          _videoMetricsSupported || metrics.containsKey('videoOutputFps') || metrics.containsKey('videoDecodeFps');
       // 音频继续播放时 currentPosition 仍会增加，不能用位置停滞作为
       // 视频无帧的前置条件；否则正好漏掉电视上最常见的“有声音、无画面”。
       // 首帧已经渲染且音频也已启动后，连续多次采样都没有解码/输出帧，
       // 才把它交给停滞恢复逻辑。
-      final noVideoFrames = _videoMetricsSupported &&
+      final noVideoFrames = videoMetricsSupported &&
           audioRendered &&
-          videoDecodeFps <= 0 &&
-          videoOutputFps <= 0 &&
+          videoDecodeFps! <= 0 &&
+          videoOutputFps! <= 0 &&
           !buffering;
       if (noVideoFrames) {
         _zeroVideoFpsSince ??= DateTime.now();
@@ -222,7 +211,7 @@ class TvPlayerController extends ChangeNotifier {
         'dropFrameRate': dropFrameRate,
         'videoDecoder': videoDecoder,
         'seekLoadDurationMs': seekLoadDurationMs,
-        'videoMetricsSupported': _videoMetricsSupported,
+        'videoMetricsSupported': videoMetricsSupported,
         'positionMs': currentPosition.inMilliseconds,
         'positionAgeMs': positionAgeMs,
         'buffering': buffering,
@@ -248,7 +237,7 @@ class TvPlayerController extends ChangeNotifier {
       }
       if (!_disposed) notifyListeners();
     } catch (error) {
-      _logger.warning('读取 IJK 视频指标失败（${error.runtimeType}）');
+      _logger.warning('读取 LibVLC 视频指标失败（${error.runtimeType}）');
     }
   }
 
@@ -319,16 +308,18 @@ class TvPlayerController extends ChangeNotifier {
     _playRequestedAt = null;
     firstVideoFrameDelayMs = null;
     _zeroVideoFpsSince = null;
-    _videoMetricsSupported = false;
-    videoDecodeFps = 0;
-    videoOutputFps = 0;
+    videoDecodeFps = null;
+    videoOutputFps = null;
+    videoDecodedFrames = null;
+    videoDisplayedFrames = null;
+    videoLostFrames = null;
     videoCachedDurationMs = null;
     audioCachedDurationMs = null;
     videoCachedBytes = null;
     audioCachedBytes = null;
     videoCachedPackets = null;
     audioCachedPackets = null;
-    dropFrameRate = 0;
+    dropFrameRate = null;
     videoDecoder = null;
     seekLoadDurationMs = null;
     _lastNativeEvent = 'prepare';
@@ -371,15 +362,15 @@ class TvPlayerController extends ChangeNotifier {
     }
     if (player.state != FijkState.idle) await player.reset();
     if (!_current(generation)) return;
-    await _applyOptions(quality: stream.quality);
+    await _applyOptions();
     if (!_current(generation)) return;
     final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
     currentUrl = _candidateAt(stream, _candidateIndex);
-    await player.setOption(FijkOption.formatCategory, 'referer', referer);
-    await player.setOption(FijkOption.formatCategory, 'user_agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
+    await player.setOption(FijkOption.formatCategory, 'http-referrer', referer);
+    await player.setOption(FijkOption.formatCategory, 'http-user-agent', 'Mozilla/5.0 (Linux; Android 4.4; TV) AppleWebKit/537.36 Chrome/80 Safari/537.36');
     if (generation != _generation) return;
     // 直播和回看都经过代理。回看地址同样带短时令牌，且清单中的相对
-    // 分片和鉴权参数需要统一改写；直接把回看 URL 交给 IJK 会在播放
+    // 分片和鉴权参数需要统一改写；直接把回看 URL 交给内核会在播放
     // 一段时间后失效，也无法进入分片诊断和备用 CDN 切换。
     final proxyUrl = hlsProxy?.playlistUrlFor(_candidateIndex);
     await player.setDataSource(proxyUrl ?? currentUrl);
@@ -440,37 +431,10 @@ class TvPlayerController extends ChangeNotifier {
     });
   }
 
-  Future<void> _applyOptions({TvQuality quality = TvQuality.high}) async {
-    // 1080p 是默认目标。输入缓冲只增加到 12 MiB，避免老电视在长时间
-    // 播放时因为直播分片较大频繁耗尽缓冲；720p 仍保持较小的内存占用。
-    // fast 和两路解码线程减少 FFmpeg 软件解码的无效工作，仍然关闭硬解。
-    final highQuality = quality == TvQuality.high;
-    maxBufferBytes = highQuality ? 12 * 1024 * 1024 : 6 * 1024 * 1024;
-    codecTuning = 'fast=1;threads=2;framedrop=1';
+  Future<void> _applyOptions() async {
     final options = FijkOption()
       ..setHostOption('request-screen-on', 1)
-      // 央视频媒体清单已经由本地代理拍平；降低探测窗口可以避免老电视
-      // 首次进入时无意义地等待数秒。
-      ..setFormatOption('analyzeduration', 500000)
-      ..setFormatOption('probesize', 1 * 1024 * 1024)
-      ..setFormatOption('rw_timeout', 10 * 1000000)
-      ..setFormatOption('timeout', 10 * 1000000)
-      ..setFormatOption('reconnect', 1)
-      // infbuf=1 会让输入缓存无限增长；在 API19 电视上会表现为先能播，
-      // 几十秒后音视频一起停住。使用有限缓存配合轻度丢帧，避免内存堆积。
-      ..setPlayerOption('max-buffer-size', maxBufferBytes)
-      // 直播流的首个关键帧可能晚于首个音频包。打开 IJK 缓冲，避免软件
-      // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
-      ..setPlayerOption('packet-buffering', 1)
-      ..setPlayerOption('infbuf', 0)
-      // 允许软件解码器在落后时丢弃可恢复帧，优先保持音视频时钟继续走。
-      ..setPlayerOption('framedrop', 1)
-      // 不设置 skip_loop_filter/skip_frame。当前随包 IJK 的 FFmpeg 选项
-      // 解析器不接受 nonref 字符串；用 framedrop 控制追赶直播延迟，
-      // 保持目标分辨率和画面连续性。
-      ..setCodecOption('fast', 1)
-      ..setCodecOption('threads', 2)
-      ..setPlayerOption('mediacodec', 0)
+      ..setFormatOption('network-caching', networkCachingMs)
       ..setPlayerOption('start-on-prepared', 1);
     await player.applyOptions(options);
   }
@@ -564,8 +528,7 @@ class TvPlayerController extends ChangeNotifier {
   Future<void> _stopForBackground() async {
     if (await player.id < 0) return;
     final nativeState = player.state;
-    // 先静音再停止。老 IJK 在 stop/reset 返回后可能还有一小段音频尾巴，
-    // 这一步保证切到后台后不会继续出声；恢复前台时再恢复音量。
+    // 先静音再停止，恢复前台时再恢复音量。
     try {
       await player.setVolume(0);
       _mutedForBackground = true;
@@ -657,8 +620,7 @@ class TvPlayerController extends ChangeNotifier {
     player.removeListener(_onPlayerChanged);
     try {
       if (await player.id < 0) return;
-      // Android 4.4 的 stop/release 有异步音频尾巴，先静音可避免返回键
-      // 退出后旧 IJK 实例继续出声，重新进入时与新实例叠加。
+      // 退出时先静音，再停止和释放原生实例。
       try {
         await player.setVolume(0);
       } catch (_) {

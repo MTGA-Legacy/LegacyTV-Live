@@ -91,16 +91,23 @@ jobs:
           test -f "$arm64_source"
           cp "$arm32_source" "$output_dir/LegacyTV-Live-arm32.apk"
           cp "$arm64_source" "$output_dir/LegacyTV-Live-arm64.apk"
-          if unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/arm64-v8a/'; then
-            echo 'arm32 APK unexpectedly contains arm64-v8a libraries' >&2
-            exit 1
-          fi
-          if unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/armeabi-v7a/'; then
-            echo 'arm64 APK unexpectedly contains armeabi-v7a libraries' >&2
-            exit 1
-          fi
-          unzip -l "$output_dir/LegacyTV-Live-arm32.apk" | grep -q 'lib/armeabi-v7a/libijkplayer.so'
-          unzip -l "$output_dir/LegacyTV-Live-arm64.apk" | grep -q 'lib/arm64-v8a/libijkplayer.so'
+          verify_apk_libraries() {
+            local apk="$1" abi="$2" entries
+            entries="$(unzip -Z1 "$apk")"
+            for library in libvlc.so libvlcjni.so libc++_shared.so; do
+              grep -Fxq "lib/$abi/$library" <<< "$entries"
+            done
+            if awk -F/ -v abi="$abi" '$1 == "lib" && $3 ~ /\.so$/ && $2 != abi { print; found = 1 } END { exit !found }' <<< "$entries"; then
+              echo "$apk contains libraries for a different ABI" >&2
+              exit 1
+            fi
+            if grep -Eq '^lib/[^/]+/libijk[^/]*\.so$' <<< "$entries"; then
+              echo "$apk contains obsolete IJK libraries" >&2
+              exit 1
+            fi
+          }
+          verify_apk_libraries "$output_dir/LegacyTV-Live-arm32.apk" armeabi-v7a
+          verify_apk_libraries "$output_dir/LegacyTV-Live-arm64.apk" arm64-v8a
       - name: Verify package identity, version and signing certificate
         shell: bash
         run: |

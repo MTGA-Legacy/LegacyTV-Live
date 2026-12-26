@@ -61,9 +61,11 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   }
 
   Duration _bufferPos = Duration();
+  bool _hasBufferPosition = false;
 
   /// return the current buffered position
   Duration get bufferPos => _bufferPos;
+  bool get hasBufferPosition => _hasBufferPosition;
 
   final StreamController<Duration> _bufferPosController =
       StreamController.broadcast();
@@ -92,8 +94,7 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   /// return the current playing position
   Duration get currentPos => _currentPos;
 
-  /// Current IJK decoder/output rates, used to detect audio-only progress when
-  /// the rendered video has stalled. The bundled IJK AAR exposes these values.
+  /// Native video output counters and sampled frame rates, when available.
   Future<Map<String, dynamic>> getVideoMetrics() async {
     await _nativeSetup.future;
     return await _channel.invokeMapMethod<String, dynamic>('getVideoMetrics') ?? const {};
@@ -453,6 +454,7 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
         await _channel.invokeMethod("reset");
         _currentPos = Duration.zero;
         _bufferPos = Duration.zero;
+        _hasBufferPosition = false;
         _bufferPercent = 0;
         _buffering = false;
         _seeking = false;
@@ -613,10 +615,13 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
         FijkLog.d("$this freeze ${value ? "start" : "end"}");
         break;
       case 'buffering':
-        int head = map['head'] ?? 0;
+        int? head = map['head'];
         int percent = map['percent'] ?? 0;
-        _bufferPos = Duration(milliseconds: head);
-        _bufferPosController.add(_bufferPos);
+        if (head != null) {
+          _hasBufferPosition = true;
+          _bufferPos = Duration(milliseconds: head);
+          _bufferPosController.add(_bufferPos);
+        }
         _bufferPercent = percent;
         _bufferPercentController.add(percent);
         break;
@@ -635,6 +640,9 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
         break;
       case 'seek_complete':
         _seeking = false;
+        break;
+      case 'error':
+        _errorListener(PlatformException(code: map['code'], message: map['message']));
         break;
       default:
         break;

@@ -16,9 +16,6 @@ rootProject.allprojects {
     repositories {
         google()
         mavenCentral()
-        flatDir {
-            dirs project(':fijkplayer_ijkfix').file('aars')
-        }
     }
 }
 
@@ -33,13 +30,13 @@ android {
     }
 
     defaultConfig {
-        minSdkVersion 16
+        minSdkVersion 17
     }
 }
 
 
 dependencies {
-    api(name: 'fijkplayer-full-release', ext: 'aar')
+    implementation 'org.videolan.android:libvlc-all:3.6.2'
 
     implementation 'androidx.annotation:annotation:1.2.0'
 }
