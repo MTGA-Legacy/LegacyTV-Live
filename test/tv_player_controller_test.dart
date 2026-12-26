@@ -90,6 +90,7 @@ void main() {
     await tester.pump(const Duration(seconds: 36));
     expect(controller.state, TvPlaybackState.completed);
     expect(refreshes, 1);
-    await controller.disposePlayer();
+    // 平台事件订阅的取消会等待底层消息通道清理。
+    await tester.runAsync(controller.disposePlayer);
   }, timeout: const Timeout(Duration(seconds: 25)));
 }
