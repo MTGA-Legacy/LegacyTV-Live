@@ -378,7 +378,7 @@ class LocalHlsProxy {
         stage = 'headers';
         final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
         status = upstream.statusCode;
-        if (status! < 200 || status >= 300) {
+        if (status < 200 || status >= 300) {
           stage = 'status';
           await upstream.timeout(_mediaBodyTimeout).drain<void>();
           response.statusCode = status;
@@ -404,14 +404,17 @@ class LocalHlsProxy {
           errorType = error.runtimeType.toString();
           if (attempt == 1) rethrow;
           stage = 'retry';
-          upstreamRequest?.abort();
+          outbound.abort();
         }
       }
       final upstream = completedResponse;
       final body = completeBody;
-      if (upstream == null || body == null) throw const HttpException('Incomplete body');
+      final completedStatus = status;
+      if (upstream == null || body == null || completedStatus == null) {
+        throw const HttpException('Incomplete body');
+      }
 
-      response.statusCode = status!;
+      response.statusCode = completedStatus;
       response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate');
       response.headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
       for (final name in [
