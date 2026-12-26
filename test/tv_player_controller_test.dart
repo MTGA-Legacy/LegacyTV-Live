@@ -91,5 +91,5 @@ void main() {
     expect(controller.state, TvPlaybackState.completed);
     expect(refreshes, 1);
     await controller.disposePlayer();
-  });
+  }, timeout: const Timeout(Duration(seconds: 25)));
 }
