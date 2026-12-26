@@ -352,28 +352,66 @@ class LocalHlsProxy {
     int? status;
     int? expected;
     var bytes = 0;
+    var fetchAttempts = 0;
     var stage = 'connect';
     var committed = false;
     var success = false;
     var cancelled = false;
     String? errorType;
     try {
-      final outbound = await _open(sourceUri, _mediaConnectTimeout);
-      upstreamRequest = outbound;
       final stream = store.stream;
-      outbound.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
-      outbound.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
-      outbound.headers.set(HttpHeaders.acceptHeader, '*/*');
-      outbound.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-      outbound.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-      for (final name in [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
-        final value = request.headers.value(name);
-        if (value != null) outbound.headers.set(name, value);
+      Uint8List? completeBody;
+      HttpClientResponse? completedResponse;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        fetchAttempts++;
+        final outbound = await _open(sourceUri, _mediaConnectTimeout);
+        upstreamRequest = outbound;
+        outbound.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
+        outbound.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
+        outbound.headers.set(HttpHeaders.acceptHeader, '*/*');
+        outbound.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+        outbound.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+        for (final name in [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
+          final value = request.headers.value(name);
+          if (value != null) outbound.headers.set(name, value);
+        }
+        stage = 'headers';
+        final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
+        status = upstream.statusCode;
+        if (status! < 200 || status >= 300) {
+          stage = 'status';
+          await upstream.timeout(_mediaBodyTimeout).drain<void>();
+          response.statusCode = status;
+          committed = true;
+          await response.close().timeout(_mediaBodyTimeout);
+          return;
+        }
+
+        expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
+        bytes = 0;
+        final body = BytesBuilder(copy: false);
+        try {
+          stage = 'body';
+          await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
+            body.add(chunk);
+            bytes += chunk.length;
+          }
+          if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
+          completedResponse = upstream;
+          completeBody = body.takeBytes();
+          break;
+        } catch (error) {
+          errorType = error.runtimeType.toString();
+          if (attempt == 1) rethrow;
+          stage = 'retry';
+          upstreamRequest?.abort();
+        }
       }
-      stage = 'headers';
-      final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
-      status = upstream.statusCode;
-      response.statusCode = status;
+      final upstream = completedResponse;
+      final body = completeBody;
+      if (upstream == null || body == null) throw const HttpException('Incomplete body');
+
+      response.statusCode = status!;
       response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate');
       response.headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
       for (final name in [
@@ -383,27 +421,9 @@ class LocalHlsProxy {
         final value = upstream.headers[name];
         if (value != null) response.headers.set(name, value);
       }
-      if (status < 200 || status >= 300) {
-        stage = 'status';
-        await upstream.timeout(_mediaBodyTimeout).drain<void>();
-        committed = true;
-        await response.close().timeout(_mediaBodyTimeout);
-        return;
-      }
-
-      expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
-      // 只有确认整段已收齐后才交给解码器，避免把上游断开的 H.264 片段
-      // 当成完整响应。典型直播分片只有数 MB，逐段暂存可以控制峰值内存。
-      stage = 'body';
-      final body = BytesBuilder(copy: false);
-      await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
-        body.add(chunk);
-        bytes += chunk.length;
-      }
-      if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
       stage = 'downstream';
       if (expected != null) response.contentLength = expected;
-      response.add(body.takeBytes());
+      response.add(body);
       committed = true;
       await response.close().timeout(_mediaBodyTimeout);
       success = true;
@@ -444,6 +464,7 @@ class LocalHlsProxy {
         'elapsedMs': lastMediaDurationMs,
         'bytes': bytes,
         'expectedBytes': expected,
+        'attempts': fetchAttempts,
         'success': success,
         'cancelled': cancelled,
         if (!success) 'stage': stage,
