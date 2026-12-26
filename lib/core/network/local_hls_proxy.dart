@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import '../debug/diagnostics.dart';
 import '../log/logger.dart';
@@ -392,19 +391,18 @@ class LocalHlsProxy {
       }
 
       expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
-      // 首个正文块到达之前仍可以返回 502。逐块写入保留背压，不缓存整段。
+      // 只有确认整段已收齐后才交给解码器，避免把上游断开的 H.264 片段
+      // 当成完整响应。典型直播分片只有数 MB，逐段暂存可以控制峰值内存。
       stage = 'body';
+      final body = BytesBuilder(copy: false);
       await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
-        stage = 'downstream';
-        if (!committed && expected != null) response.contentLength = expected;
-        committed = true;
-        response.add(chunk);
-        await response.flush().timeout(_mediaBodyTimeout);
+        body.add(chunk);
         bytes += chunk.length;
-        stage = 'body';
       }
       if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
       stage = 'downstream';
+      if (expected != null) response.contentLength = expected;
+      response.add(body.takeBytes());
       committed = true;
       await response.close().timeout(_mediaBodyTimeout);
       success = true;
