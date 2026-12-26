@@ -1,4 +1,5 @@
 import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
+import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:legacytv_live/core/player/tv_player_controller.dart';
@@ -90,7 +91,10 @@ void main() {
     await tester.pump(const Duration(seconds: 36));
     expect(controller.state, TvPlaybackState.completed);
     expect(refreshes, 1);
-    // 平台事件订阅的取消会等待底层消息通道清理。
-    await tester.runAsync(controller.disposePlayer);
+    // 控制器已有的播放队列与事件订阅均在 Widget 测试的虚拟时间区创建。
+    var released = false;
+    unawaited(controller.disposePlayer().then((_) => released = true));
+    await tester.pump();
+    expect(released, isTrue, reason: '播放队列和原生事件订阅应已释放');
   }, timeout: const Timeout(Duration(seconds: 25)));
 }
