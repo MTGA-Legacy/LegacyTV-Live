@@ -207,16 +207,16 @@ class _FijkViewState extends State<FijkView> {
   void _setupTexture() async {
     if (_settingUpTexture) return;
     _settingUpTexture = true;
-    final int? vid;
+    final int vid;
     try {
-      vid = await widget.player.setupSurface();
+      vid = await widget.player.setupSurface() ?? -1;
     } catch (error) {
       FijkLog.e("setupSurface failed: ${error.runtimeType}");
       return;
     } finally {
       _settingUpTexture = false;
     }
-    if (vid == null || vid < 0) {
+    if (vid < 0) {
       FijkLog.e("failed to set surface");
       return;
     }
