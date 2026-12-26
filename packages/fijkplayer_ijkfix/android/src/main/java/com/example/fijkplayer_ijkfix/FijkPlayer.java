@@ -182,7 +182,7 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             return mSurfaceTextureEntry.id();
         else {
             Log.e("FIJKPLAYER", "setup surface, null SurfaceTextureEntry");
-            return 0;
+            return -1;
         }
     }
 
@@ -244,8 +244,13 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
         }
     }
 
+    // Flutter 方法返回和事件通知分属两个通道。标记已经发出的事件，
+    // 让 Dart 在 reset 后丢弃仍排队等待交付的上一轮回调。
+    private int mSourceId = 0;
+
     private void handleEvent(int what, int arg1, int arg2, Object extra) {
         Map<String, Object> event = new HashMap<>();
+        event.put("sourceId", mSourceId);
 
         switch (what) {
             case PREPARED:
@@ -255,6 +260,7 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
                 mEventSink.success(event);
                 break;
             case PLAYBACK_STATE_CHANGED:
+                if (arg2 < 0) arg2 = mState;
                 mState = arg1;
                 event.put("event", "state_change");
                 event.put("new", arg1);
@@ -505,6 +511,8 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             applyOptions(call.arguments);
             result.success(null);
         } else if (call.method.equals("setDataSource")) {
+            Integer sourceId = call.argument("sourceId");
+            if (sourceId != null) mSourceId = sourceId;
             String url = call.argument("url");
             Uri uri = Uri.parse(url);
             boolean openAsset = false;
@@ -545,6 +553,10 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
                 result.error("-1162824012", "Local IOException:" + e.getMessage(), null);
             }
         } else if (call.method.equals("prepareAsync")) {
+            if (mState != initialized && mState != stopped) {
+                result.error("invalid_state", "prepareAsync requires an initialized source", mState);
+                return;
+            }
             setup();
             mIjkMediaPlayer.prepareAsync();
             handleEvent(PLAYBACK_STATE_CHANGED, asyncPreparing, -1, null);
@@ -564,8 +576,11 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             handleEvent(PLAYBACK_STATE_CHANGED, stopped, -1, null);
             result.success(null);
         } else if (call.method.equals("reset")) {
-            mIjkMediaPlayer.reset();
             stopPositionPolling();
+            mIjkMediaPlayer.reset();
+            mWidth = mHeight = 0;
+            mRotate = -1;
+            if (mSurface != null) mIjkMediaPlayer.setSurface(mSurface);
             handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
             result.success(null);
         } else if (call.method.equals("getVideoMetrics")) {

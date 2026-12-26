@@ -107,6 +107,8 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
 
   bool _buffering = false;
   bool _seeking = false;
+  bool _resetting = false;
+  int _sourceId = 0;
 
   /// return true if the player is buffering
   bool get isBuffering => _buffering;
@@ -179,8 +181,13 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   Future<void> _doNativeSetup() async {
     _playerId = -1;
     _callId = 0;
-    _playerId = await FijkPlugin._createPlayer();
+    try {
+      _playerId = await FijkPlugin._createPlayer();
+    } catch (error) {
+      FijkLog.e("createPlayer failed: ${error.runtimeType}");
+    }
     if (_playerId < 0) {
+      _nativeSetup.complete(-1);
       _setValue(value.copyWith(state: FijkState.error));
       return;
     }
@@ -311,12 +318,17 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
     await _nativeSetup.future;
     if (state == FijkState.idle || state == FijkState.initialized) {
       try {
-        FijkLog.i("$this invoke setDataSource $path");
+        FijkLog.i("$this invoke setDataSource");
         _dataSource = path;
         await _channel
-            .invokeMethod("setDataSource", <String, dynamic>{'url': path});
+            .invokeMethod("setDataSource", <String, dynamic>{'url': path, 'sourceId': ++_sourceId});
+        // Android 的方法回复可能早于事件通道的 initialized 通知。
+        if (state == FijkState.idle) {
+          _setValue(value.copyWith(state: FijkState.initialized));
+        }
       } on PlatformException catch (e) {
-        return _errorListener(e);
+        _errorListener(e);
+        rethrow;
       }
       if (autoPlay == true) {
         await start();
@@ -435,11 +447,21 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
       _callId += 1;
       int cid = _callId;
       FijkLog.i("$this invoke reset #$cid");
-      await _channel.invokeMethod("reset").then((_) {
+      _resetting = true;
+      _sourceId++;
+      try {
+        await _channel.invokeMethod("reset");
+        _currentPos = Duration.zero;
+        _bufferPos = Duration.zero;
+        _bufferPercent = 0;
+        _buffering = false;
+        _seeking = false;
+        _setValue(
+            const FijkValue.uninitialized().copyWith(fullScreen: value.fullScreen));
         FijkLog.i("$this invoke reset #$cid -> done");
-      });
-      _setValue(
-          FijkValue.uninitialized().copyWith(fullScreen: value.fullScreen));
+      } finally {
+        _resetting = false;
+      }
     }
   }
 
@@ -474,14 +496,25 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
       FijkLog.w("$this stop during release failed: $error");
     } finally {
       _setValue(value.copyWith(state: FijkState.end));
-      await _nativeEventSubscription?.cancel();
-      _nativeEventSubscription = null;
-      _allInstance.remove(_playerId);
       try {
-        await FijkPlugin._releasePlayer(_playerId);
-        FijkLog.i("$this invoke release #$cid -> done");
+        await _nativeEventSubscription?.cancel();
+      } catch (error) {
+        FijkLog.w("event channel cleanup failed: ${error.runtimeType}");
+      }
+      _nativeEventSubscription = null;
+      try {
+        if (_playerId >= 0) {
+          _channel.setMethodCallHandler(null);
+          _allInstance.remove(_playerId);
+          await FijkPlugin._releasePlayer(_playerId);
+          FijkLog.i("$this invoke release #$cid -> done");
+        }
       } finally {
         _playerId = -1;
+        _currentPosController.close();
+        _bufferPosController.close();
+        _bufferPercentController.close();
+        _bufferStateController.close();
       }
     }
   }
@@ -522,7 +555,9 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   }
 
   void _eventListener(dynamic event) {
+    if (_resetting) return;
     final Map<dynamic, dynamic> map = event;
+    if (map['sourceId'] != null && map['sourceId'] != _sourceId) return;
     switch (map['event']) {
       case 'prepared':
         int duration = map['duration'] ?? 0;
@@ -548,7 +583,9 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
           FijkLog.i("$this state changed to $fpState <= $oldState");
           FijkException? fijkException =
               (fpState != FijkState.error) ? FijkException.noException : null;
-          if (newStateId == FijkState.prepared.index) {
+          if (fpState == FijkState.idle) {
+            _setValue(const FijkValue.uninitialized().copyWith(fullScreen: value.fullScreen));
+          } else if (newStateId == FijkState.prepared.index) {
             _setValue(value.copyWith(
                 prepared: true, state: fpState, exception: fijkException));
           } else if (newStateId < FijkState.prepared.index) {
@@ -605,7 +642,8 @@ class FijkPlayer extends ChangeNotifier implements ValueListenable<FijkValue> {
   }
 
   void _errorListener(Object obj) {
-    final PlatformException e = obj as PlatformException;
+    if (_resetting || obj is! PlatformException) return;
+    final PlatformException e = obj;
     FijkException exception = FijkException.fromPlatformException(e);
     FijkLog.e("$this errorListener: $exception");
     _setValue(value.copyWith(exception: exception));

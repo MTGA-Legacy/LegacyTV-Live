@@ -134,6 +134,7 @@ class DebugServer {
     return {
       ...base,
       'deepDiagnostics': true,
+      'attempt': player.attempt,
       'videoRenderStart': player.videoRendered,
       'audioRenderStart': player.audioRendered,
       'completed': player.completed,
@@ -180,7 +181,8 @@ class DebugServer {
     final diagnosis = player.diagnosis;
     final recommendation = switch (diagnosis) {
       'network_buffering' => '网络或 CDN 分片供应不足，先观察缓冲百分比和备用地址。',
-      'player_starting' => '清单和分片已经接通，IJK 正在完成首帧探测；老设备首次启动可能需要几十秒。',
+      'idle' => '播放器处于空闲或后台状态。',
+      'player_starting' => '尚未收到本轮视频首帧，请查看清单和分片请求结果。',
       'video_decode_stalled' => '视频输出帧率持续为零或视频位置停滞；优先检查软解负载和视频轨。',
       'audio_video_stalled' => '音频已渲染但视频位置持续不变；优先检查软解负载、视频轨和关键帧。',
       'cdn_manifest_forbidden' => 'CDN 清单返回 401/403；地址接口可能成功，但播放令牌或请求头已失效。',

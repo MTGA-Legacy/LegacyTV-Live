@@ -61,7 +61,7 @@ class _TvPageState extends State<TvPage> {
   void _onStoreChanged() {
     final channel = store.current;
     final stream = store.stream;
-    final channelChanged = channel != _lastChannel;
+    player.autoRetry = store.autoRetry;
     if (channel != null && channel != _lastChannel) {
       _lastChannel = channel;
       _showInfo = true;
@@ -78,11 +78,11 @@ class _TvPageState extends State<TvPage> {
     final canStartPendingStream = stream != null &&
         store.resolving &&
         store.streamNeedsRestart &&
-        (store.lastResolveResult == 'cached_pending' || store.lastResolveResult == 'retry_pending');
+        store.lastResolveResult == 'cached_pending';
     if (stream != null && (!store.resolving || canStartPendingStream)) {
       // 直播令牌会周期性刷新，但刷新地址不等于切台。只在 Store 明确要求
       // 重建（切台、清晰度、回看、恢复前台）时重新初始化 IJK。
-      final shouldRestart = store.streamNeedsRestart || channelChanged || store.replayAfterResume || player.state == TvPlaybackState.error;
+      final shouldRestart = store.streamNeedsRestart || store.replayAfterResume;
       if (shouldRestart) {
         store.consumeStreamRestart();
         unawaited(player.play(stream));
@@ -92,6 +92,7 @@ class _TvPageState extends State<TvPage> {
   }
 
   void _onPlayerChanged() {
+    if (player.state == TvPlaybackState.completed) store.finishCatchup();
     if (mounted) setState(() {});
   }
 
@@ -216,6 +217,10 @@ class _TvPageState extends State<TvPage> {
         _selectProgram();
       } else if (_panelVisible) {
         _selectPanelChannel();
+      } else if (store.catchupFinished) {
+        unawaited(store.returnToLive());
+      } else if (store.error != null || player.state == TvPlaybackState.error) {
+        if (!store.resolving) unawaited(store.retryCurrentStream());
       } else {
         _openPanel();
       }
@@ -315,8 +320,11 @@ class _TvPageState extends State<TvPage> {
               _buildPlayer(),
               _buildTopBar(),
               if (_showInfo) _buildInfoBar(),
-              if (store.loading || (store.resolving && store.stream == null)) _buildLoading(),
-              if (store.error != null && !store.loading) _buildError(),
+              if (store.catchupFinished || store.error != null || player.state == TvPlaybackState.error)
+                _buildError()
+              else if (store.loading || (store.resolving && store.stream == null) ||
+                  player.state == TvPlaybackState.loading || (player.buffering && player.videoStalled))
+                _buildLoading(),
               ExcludeFocus(child: _buildChannelPanel()),
               ExcludeFocus(child: _buildProgramPanel()),
               if (_notice != null)
@@ -423,7 +431,7 @@ class _TvPageState extends State<TvPage> {
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white70)),
                 const SizedBox(width: 16),
-                Text(store.loading ? '正在加载频道' : '正在连接直播', style: const TextStyle(color: Colors.white, fontSize: 22)),
+                Text(store.loading ? '正在加载频道' : player.rendered ? '正在缓冲' : store.isCatchup ? '正在连接回看' : '正在连接直播', style: const TextStyle(color: Colors.white, fontSize: 22)),
               ]),
             ),
           ),
@@ -438,7 +446,7 @@ class _TvPageState extends State<TvPage> {
       right: 0,
       bottom: 120,
       child: Center(
-        child: Text('${store.error}\n按 OK 打开频道列表重试', textAlign: TextAlign.center, style: const TextStyle(color: Colors.orangeAccent, fontSize: 20, height: 1.5)),
+        child: Text(store.catchupFinished ? '回看已结束，按 OK 返回直播' : '${store.error ?? player.errorMessage}\n按 OK 重试', textAlign: TextAlign.center, style: const TextStyle(color: Colors.orangeAccent, fontSize: 20, height: 1.5)),
       ),
     );
   }
@@ -447,9 +455,7 @@ class _TvPageState extends State<TvPage> {
     final start = program.start;
     final end = program.end;
     if (start == null || end == null || !end.isAfter(start)) return 0;
-    final now = store.isCatchup && store.playbackTime != null && store.playbackStartedAt != null
-        ? store.playbackTime!.add(DateTime.now().difference(store.playbackStartedAt!))
-        : DateTime.now();
+    final now = store.catchupPosition ?? DateTime.now();
     return ((now.difference(start).inMilliseconds / end.difference(start).inMilliseconds).clamp(0.0, 1.0)).toDouble();
   }
 

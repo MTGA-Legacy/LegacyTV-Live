@@ -35,11 +35,14 @@ class TvStore extends ChangeNotifier {
   int? _lastResolveDurationMs;
   bool _replayAfterResume = false;
   bool _streamNeedsRestart = false;
+  bool _skipCacheUntilReady = false;
+  bool _catchupFinished = false;
   bool _disposed = false;
   int _loadGeneration = 0;
   Future<void> _resolveQueue = Future<void>.value();
   Future<void>? _queuedResolveFuture;
   String? _queuedResolveKey;
+  int? _queuedResolveGeneration;
 
   TvStore({required this.provider, TvProviderRegistry? registry}) : registry = registry ?? TvProviderRegistry([provider]);
 
@@ -68,7 +71,25 @@ class TvStore extends ChangeNotifier {
     return null;
   }
 
-  bool get isCatchup => stream?.catchup ?? false;
+  bool get catchupFinished => _catchupFinished;
+  bool get isCatchup => _playbackBase != null || stream?.catchup == true;
+  DateTime? get catchupPosition {
+    final base = _playbackBase ?? stream?.playbackTime;
+    final started = _playbackStartedAt;
+    return base == null || started == null ? base : base.add(DateTime.now().difference(started));
+  }
+
+  void finishCatchup() {
+    if (!isCatchup || _catchupFinished) return;
+    _catchupFinished = true;
+    _refreshTimer?.cancel();
+    _nextRefreshAt = null;
+    _resolveGeneration++;
+    resolving = false;
+    _playbackBase = catchupPosition;
+    _playbackStartedAt = null;
+  }
+
   DateTime? get playbackTime => stream?.playbackTime;
   DateTime? get playbackStartedAt => _playbackStartedAt;
   DateTime? get lastResolveAt => _lastResolveAt;
@@ -141,6 +162,7 @@ class TvStore extends ChangeNotifier {
     if (_disposed) return;
     _refreshTimer?.cancel();
     _resolveGeneration++;
+    error = null;
     current = channel;
     TvPreferences.lastChannel = channel.channelNumber;
     stream = null;
@@ -148,6 +170,8 @@ class TvStore extends ChangeNotifier {
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
+    _catchupFinished = false;
+    _skipCacheUntilReady = false;
     _playbackBase = null;
     _playbackStartedAt = null;
     _programRefreshKey = null;
@@ -172,6 +196,8 @@ class TvStore extends ChangeNotifier {
     programs = const [];
     _programsLoadedAt = null;
     selectedProgram = null;
+    _catchupFinished = false;
+    _skipCacheUntilReady = false;
     _playbackBase = null;
     _playbackStartedAt = null;
     await _closeProviderInstance(previous);
@@ -185,8 +211,8 @@ class TvStore extends ChangeNotifier {
     // 选择。真正的请求仍由串行队列执行，避免同时打爆短时令牌。
     _resolveGeneration++;
     TvPreferences.quality = value;
-    if (current == null) return;
-    final playback = isCatchup ? playbackTime : null;
+    if (current == null || _catchupFinished) return;
+    final playback = catchupPosition;
     _refreshTimer?.cancel();
     stream = null;
     _streamNeedsRestart = true;
@@ -197,6 +223,9 @@ class TvStore extends ChangeNotifier {
   void setAutoRetry(bool value) {
     if (_disposed) return;
     TvPreferences.autoRetry = value;
+    if (stream == null && current != null && !_catchupFinished) {
+      _scheduleRefresh(current!, catchupPosition);
+    }
     _notifyListeners();
   }
 
@@ -229,6 +258,7 @@ class TvStore extends ChangeNotifier {
     if (channel == null || program.start == null) return;
     _refreshTimer?.cancel();
     _resolveGeneration++;
+    _catchupFinished = false;
     _playbackBase = program.start;
     _playbackStartedAt = DateTime.now();
     selectedProgram = program;
@@ -243,6 +273,8 @@ class TvStore extends ChangeNotifier {
     if (_disposed) return;
     _refreshTimer?.cancel();
     _resolveGeneration++;
+    _catchupFinished = false;
+    _skipCacheUntilReady = false;
     _playbackBase = null;
     _playbackStartedAt = null;
     selectedProgram = null;
@@ -254,13 +286,14 @@ class TvStore extends ChangeNotifier {
   }
 
   Future<void> retryCurrentStream() async {
-    if (_disposed) return;
-    final playback = isCatchup ? playbackTime : null;
+    if (_disposed || _backgroundPaused || _catchupFinished) return;
+    if (current == null) return load();
+    final playback = catchupPosition;
     _refreshTimer?.cancel();
     _resolveGeneration++;
-    // 恢复卡顿时保留当前地址，避免刷新请求失败把电视画面立刻清黑。
-    // 页面会先重启当前地址保持画面，解析成功后代理自动使用新令牌；
-    // 若当前没有地址，则等解析结果回来再启动播放器。
+    // 故障重连和冷启动不同。清除失效地址并禁止从偏好缓存立即取回同一地址。
+    _skipCacheUntilReady = true;
+    stream = null;
     _streamNeedsRestart = true;
     _lastResolveResult = 'retry_pending';
     error = null;
@@ -273,18 +306,20 @@ class TvStore extends ChangeNotifier {
   /// 播放器超时、定时续期和页面操作可能同时触发解析；如果让它们并行，
   /// 央视频的短时令牌会被快速替换，代理拿到的清单也会互相覆盖。
   Future<void> resolveCurrent({DateTime? playbackTime, bool force = false}) {
-    if (_disposed || _backgroundPaused || current == null) return Future<void>.value();
+    if (_disposed || _backgroundPaused || _catchupFinished || current == null) return Future<void>.value();
     final requestedChannel = current!;
     final requestedProvider = provider;
     final requestedQuality = quality;
     final channelId = requestedChannel.id;
     final playbackKey = playbackTime?.millisecondsSinceEpoch;
-    final requestKey = '$channelId|${requestedQuality.key}|${playbackKey ?? 'live'}';
+    final requestKey = '${requestedProvider.id}|$channelId|${requestedQuality.key}|${playbackKey ?? 'live'}';
     final queued = _queuedResolveFuture;
-    if (!force && queued != null && _queuedResolveKey == requestKey) return queued;
+    if (!force && queued != null && _queuedResolveGeneration == _resolveGeneration && _queuedResolveKey == requestKey) return queued;
 
+    final generation = ++_resolveGeneration;
     final operation = _resolveQueue.then<void>(
       (_) => _resolveCurrentNow(
+        generation: generation,
         playbackTime: playbackTime,
         expectedChannel: requestedChannel,
         expectedProvider: requestedProvider,
@@ -293,6 +328,7 @@ class TvStore extends ChangeNotifier {
       onError: (Object error, StackTrace stack) {
         _logger.warning('清理上一次地址解析队列错误：${error.runtimeType}');
         return _resolveCurrentNow(
+          generation: generation,
           playbackTime: playbackTime,
           expectedChannel: requestedChannel,
           expectedProvider: requestedProvider,
@@ -300,6 +336,7 @@ class TvStore extends ChangeNotifier {
         );
       },
     );
+    _queuedResolveGeneration = generation;
     _queuedResolveKey = requestKey;
     _queuedResolveFuture = operation;
     _resolveQueue = operation.whenComplete(() {
@@ -312,6 +349,7 @@ class TvStore extends ChangeNotifier {
   }
 
   Future<void> _resolveCurrentNow({
+    required int generation,
     DateTime? playbackTime,
     required TvChannel expectedChannel,
     required TvProvider expectedProvider,
@@ -320,7 +358,7 @@ class TvStore extends ChangeNotifier {
     if (_disposed || _backgroundPaused) return;
     final channel = current;
     if (channel == null || channel != expectedChannel || provider != expectedProvider || quality != expectedQuality) return;
-    final generation = ++_resolveGeneration;
+    if (generation != _resolveGeneration) return;
     _lastResolveAt = DateTime.now();
     _lastResolveError = null;
     _lastResolveDurationMs = null;
@@ -351,7 +389,8 @@ class TvStore extends ChangeNotifier {
       if (generation != _resolveGeneration || current != channel) return;
       if (nextStream != null && nextStream.url.isNotEmpty) {
         final hadStream = stream != null && stream!.url.isNotEmpty;
-        final needsNewPlayer = !hadStream || nextStream.catchup || stream?.catchup == true;
+        final needsNewPlayer = !hadStream || nextStream.catchup != stream?.catchup;
+        _skipCacheUntilReady = false;
         stream = nextStream;
         if (needsNewPlayer) _streamNeedsRestart = true;
         error = null;
@@ -364,7 +403,7 @@ class TvStore extends ChangeNotifier {
           'candidateCount': nextStream.candidates.length,
           'catchup': nextStream.catchup,
         });
-        unawaited(TvPreferences.saveRecentRequest(provider.id, channel.id, {
+        if (!nextStream.catchup) unawaited(TvPreferences.saveRecentRequest(provider.id, channel.id, {
           'savedAt': DateTime.now().toIso8601String(),
           'stream': nextStream.toJson(),
         }));
@@ -412,7 +451,7 @@ class TvStore extends ChangeNotifier {
     } catch (e, st) {
       if (generation != _resolveGeneration || current != channel) return;
       _lastResolveResult = 'error';
-      _lastResolveError = '$e';
+      _lastResolveError = e.runtimeType.toString();
       _lastResolveDurationMs = DateTime.now().difference(resolveStartedAt).inMilliseconds;
       if (stream == null || stream!.url.isEmpty) {
         final cached = playbackTime == null ? _recentStream(channel) : null;
@@ -526,7 +565,7 @@ class TvStore extends ChangeNotifier {
     if (savedAt == null || streamPayload is! Map || DateTime.now().difference(savedAt) > const Duration(seconds: 45)) return null;
     final cached = TvStream.fromJson(Map<String, dynamic>.from(streamPayload));
     // 清晰度是用户显式选择的策略，不能用另一档位的短时地址冒充当前请求。
-    if (cached.quality != quality) return null;
+    if (_skipCacheUntilReady || cached.catchup || cached.quality != quality) return null;
     if (cached.url.isEmpty || (cached.expiresAt != null && !DateTime.now().isBefore(cached.expiresAt!))) return null;
     return cached;
   }
@@ -534,7 +573,7 @@ class TvStore extends ChangeNotifier {
   void _scheduleRefresh(TvChannel channel, DateTime? playbackTime) {
     _refreshTimer?.cancel();
     _nextRefreshAt = null;
-    if (_backgroundPaused) return;
+    if (_backgroundPaused || _catchupFinished || (stream == null && !autoRetry)) return;
     // BK 地址令牌大约 12 秒过期，提前 4 秒续期；本地 HLS 代理会把新
     // 清单交给现有 IJK 实例，续期不会重新起播。首次解析没有拿到地址时
     // 也使用同一个计时器做轻量退避，避免页面永久停在“无法获取地址”。
@@ -560,10 +599,12 @@ class TvStore extends ChangeNotifier {
   void pauseBackgroundRefresh() {
     if (_disposed || _backgroundPaused) return;
     _backgroundPaused = true;
+    _skipCacheUntilReady = true;
     _refreshTimer?.cancel();
     _refreshTimer = null;
     _nextRefreshAt = null;
     _resolveGeneration++;
+    if (_catchupFinished) return;
     // 回看暂停期间保持当前位置；恢复后从冻结的位置继续计算播放时间，
     // 不把应用在后台停留的墙上时间误算成已经播放的进度。
     if (_playbackBase != null && _playbackStartedAt != null) {
@@ -581,6 +622,7 @@ class TvStore extends ChangeNotifier {
   void resumeBackgroundRefresh() {
     if (_disposed || !_backgroundPaused) return;
     _backgroundPaused = false;
+    if (_catchupFinished) return;
     final base = _playbackBase;
     final started = _playbackStartedAt;
     final playback = base == null ? null : base.add(started == null ? Duration.zero : DateTime.now().difference(started));
@@ -589,7 +631,7 @@ class TvStore extends ChangeNotifier {
       _playbackStartedAt = DateTime.now();
     }
     _replayAfterResume = true;
-    if (current != null) unawaited(resolveCurrent(playbackTime: playback));
+    if (current != null) unawaited(resolveCurrent(playbackTime: playback, force: true));
   }
 
   bool get backgroundPaused => _backgroundPaused;

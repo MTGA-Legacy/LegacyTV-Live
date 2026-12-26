@@ -134,6 +134,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   void _showNotice(String message) {
+    if (!mounted) return;
     _noticeTimer?.cancel();
     setState(() => _notice = message);
     _noticeTimer = Timer(const Duration(seconds: 2), () { if (mounted) setState(() => _notice = null); });

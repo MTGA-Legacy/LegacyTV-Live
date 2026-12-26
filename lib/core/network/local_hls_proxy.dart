@@ -41,6 +41,11 @@ class LocalHlsProxy {
   int mediaFailures = 0;
   int consecutiveMediaFailures = 0;
   int? lastMediaStatusCode;
+  int? lastMediaBytes;
+  int? lastMediaExpectedBytes;
+  String? lastMediaErrorStage;
+  String? lastMediaErrorType;
+  int mediaCancelled = 0;
   int? lastMediaDurationMs;
   int? lastVariantWidth;
   int? lastVariantHeight;
@@ -76,6 +81,11 @@ class LocalHlsProxy {
         'mediaFailures': mediaFailures,
         'consecutiveMediaFailures': consecutiveMediaFailures,
         'lastMediaStatusCode': lastMediaStatusCode,
+        'lastMediaBytes': lastMediaBytes,
+        'lastMediaExpectedBytes': lastMediaExpectedBytes,
+        'lastMediaErrorStage': lastMediaErrorStage,
+        'lastMediaErrorType': lastMediaErrorType,
+        'mediaCancelled': mediaCancelled,
         'lastMediaDurationMs': lastMediaDurationMs,
         'lastVariantWidth': lastVariantWidth,
         'lastVariantHeight': lastVariantHeight,
@@ -133,6 +143,18 @@ class LocalHlsProxy {
   }
 
   Future<void> _handle(HttpRequest request) async {
+    // HttpServer.listen 不等待异步回调。切台关闭连接时避免向已关闭的响应二次写入。
+    try {
+      await _serve(request);
+    } catch (error) {
+      if (!_closing) _logger.warning('本地响应结束：${error.runtimeType}');
+      try {
+        await request.response.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _serve(HttpRequest request) async {
     if (request.method != 'GET' || (request.uri.path != '/live.m3u8' && request.uri.path != '/hls')) {
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
@@ -160,19 +182,21 @@ class LocalHlsProxy {
     final candidates = <String>[...allCandidates.skip(startIndex), ...allCandidates.take(startIndex)];
     final startedAt = DateTime.now();
     var lastStatusCode = HttpStatus.badGateway;
-    var manifestValid = false;
+    var writingResponse = false;
     final encryptionMethods = <String>{};
     for (var offset = 0; offset < candidates.length; offset++) {
       final candidate = candidates[offset];
       final candidateIndex = (startIndex + offset) % allCandidates.length;
       final candidateStartedAt = DateTime.now();
+      final deadline = candidateStartedAt.add(_manifestRequestTimeout);
+      lastStatusCode = HttpStatus.badGateway;
       lastCandidateIndex = candidateIndex;
       lastCandidateHost = Uri.tryParse(candidate)?.host;
       try {
         // 单个 CDN 节点不能占满短令牌窗口；总计时到期就切备用入口。
         // 清单请求必须有总截止时间。旧实现把连接、响应头和正文分别
         // 计时，坏节点一次就可能阻塞约 9 秒，电视看起来像“卡在上一台”。
-        var fetched = await _fetchManifest(Uri.parse(candidate), stream).timeout(_manifestRequestTimeout);
+        var fetched = await _fetchManifest(Uri.parse(candidate), stream, deadline);
         lastManifestErrorType = null;
         lastManifestErrorStage = null;
         lastStatusCode = fetched.statusCode;
@@ -194,7 +218,7 @@ class LocalHlsProxy {
           // 主清单选档后的媒体清单也必须受同一个总截止时间约束。
           // 如果只限制主清单，坏 CDN 会在这里按连接、响应头和正文
           // 分段等待，Android 4.4 首次进入会再次出现数秒空等。
-          fetched = await _fetchManifest(variant.uri, stream).timeout(_manifestRequestTimeout);
+          fetched = await _fetchManifest(variant.uri, stream, deadline);
           lastStatusCode = fetched.statusCode;
           if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
             _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
@@ -224,6 +248,7 @@ class LocalHlsProxy {
           return _localMediaUrl(_resolvePlaylistUri(sourceUri, withAttributes));
         }).join('\n');
 
+        writingResponse = true;
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl; charset=utf-8')
@@ -232,7 +257,6 @@ class LocalHlsProxy {
           ..headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
         request.response.write(rewritten);
         await request.response.close();
-        manifestValid = true;
         _lastManifestCandidate = candidate;
         _lastManifestStreamKey = streamKey;
         _lastManifestText = rewritten;
@@ -255,8 +279,10 @@ class LocalHlsProxy {
         });
         return;
       } catch (error) {
+        if (writingResponse || _closing) return;
+        lastStatusCode = HttpStatus.badGateway;
         lastManifestErrorType = error.runtimeType.toString();
-        lastManifestErrorStage = error is TimeoutException ? 'manifest_total_timeout' : 'manifest_request';
+        lastManifestErrorStage = error is TimeoutException ? error.message ?? 'manifest_total_timeout' : 'manifest_request';
         _recordCandidate(candidateIndex, lastStatusCode, candidateStartedAt, false, error: error.runtimeType.toString());
         _logger.warning('拉取 HLS 播放列表失败（${error.runtimeType}，${lastManifestErrorStage!}）');
       }
@@ -266,7 +292,7 @@ class LocalHlsProxy {
     // 最近一次同一候选的已改写清单，让播放器继续请求下一个分片；下一次
     // 播放列表刷新仍会回到上游，令牌恢复后自动切换到新清单。
     final cachedAt = lastManifestCacheAt;
-    final currentCandidate = allCandidates.isEmpty ? null : allCandidates[startIndex];
+    final currentCandidate = allCandidates[startIndex];
     if (_lastManifestText != null && cachedAt != null && currentCandidate == _lastManifestCandidate && streamKey == _lastManifestStreamKey && DateTime.now().difference(cachedAt) <= const Duration(seconds: 4)) {
       manifestCacheHits++;
       request.response
@@ -286,9 +312,10 @@ class LocalHlsProxy {
     }
     request.response.statusCode = HttpStatus.badGateway;
     await request.response.close();
-    if (!manifestValid) _recordManifest(success: false, statusCode: lastStatusCode, startedAt: startedAt, reason: 'upstream_unavailable');
+    _recordManifest(success: false, statusCode: lastStatusCode, startedAt: startedAt, reason: 'upstream_unavailable');
     DiagnosticsStore.record('hls_manifest', {
-      'statusCode': lastStatusCode,
+      'statusCode': HttpStatus.badGateway,
+      'upstreamStatusCode': lastStatusCode,
       'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
       'referenceCount': 0,
       'keyMethods': encryptionMethods.toList(growable: false),
@@ -319,69 +346,126 @@ class LocalHlsProxy {
       return;
     }
     final startedAt = DateTime.now();
-    mediaRequests++;
-    var responseStarted = false;
+    final id = ++mediaRequests;
+    final response = request.response;
+    HttpClientRequest? upstreamRequest;
+    int? status;
+    int? expected;
+    var bytes = 0;
+    var stage = 'connect';
+    var committed = false;
+    var success = false;
+    var cancelled = false;
+    String? errorType;
     try {
-      final upstreamRequest = await _client.getUrl(sourceUri).timeout(_mediaConnectTimeout);
+      final outbound = await _open(sourceUri, _mediaConnectTimeout);
+      upstreamRequest = outbound;
       final stream = store.stream;
-      upstreamRequest.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
-      upstreamRequest.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
-      upstreamRequest.headers.set(HttpHeaders.acceptHeader, '*/*');
-      upstreamRequest.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-      upstreamRequest.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-      final range = request.headers.value(HttpHeaders.rangeHeader);
-      if (range != null && range.isNotEmpty) upstreamRequest.headers.set(HttpHeaders.rangeHeader, range);
-      final upstream = await upstreamRequest.close().timeout(_mediaHeadersTimeout);
-      final status = upstream.statusCode;
-      DiagnosticsStore.record('hls_segment', {
-        'host': sourceUri.host,
-        'statusCode': status,
-        'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'success': status >= 200 && status < 300,
-      });
-      lastMediaStatusCode = status;
-      lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
+      outbound.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
+      outbound.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
+      outbound.headers.set(HttpHeaders.acceptHeader, '*/*');
+      outbound.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      outbound.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      for (final name in [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
+        final value = request.headers.value(name);
+        if (value != null) outbound.headers.set(name, value);
+      }
+      stage = 'headers';
+      final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
+      status = upstream.statusCode;
+      response.statusCode = status;
+      response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate');
+      response.headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
+      for (final name in [
+        HttpHeaders.contentTypeHeader, HttpHeaders.contentRangeHeader, HttpHeaders.acceptRangesHeader,
+        HttpHeaders.etagHeader, HttpHeaders.lastModifiedHeader,
+      ]) {
+        final value = upstream.headers[name];
+        if (value != null) response.headers.set(name, value);
+      }
       if (status < 200 || status >= 300) {
-        mediaFailures++;
-        consecutiveMediaFailures++;
-        await upstream.drain<void>();
-        request.response.statusCode = status;
-        await request.response.close();
+        stage = 'status';
+        await upstream.timeout(_mediaBodyTimeout).drain<void>();
+        committed = true;
+        await response.close().timeout(_mediaBodyTimeout);
         return;
       }
-      mediaSuccesses++;
-      consecutiveMediaFailures = 0;
-      request.response
-        ..statusCode = status
-        ..headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate')
-        ..headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
-      final contentType = upstream.headers.contentType;
-      if (contentType != null) request.response.headers.contentType = contentType;
-      final contentLength = upstream.contentLength;
-      if (contentLength >= 0) request.response.contentLength = contentLength;
-      // A stalled CDN connection must finish the request and let the player
-      // trigger its normal recovery path instead of holding IJK forever.
-      responseStarted = true;
-      await upstream.timeout(_mediaBodyTimeout).pipe(request.response);
-    } catch (error) {
-      mediaFailures++;
-      consecutiveMediaFailures++;
-      lastMediaStatusCode = null;
-      lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
-      DiagnosticsStore.record('hls_segment', {
-        'host': sourceUri.host,
-        'statusCode': null,
-        'elapsedMs': DateTime.now().difference(startedAt).inMilliseconds,
-        'success': false,
-        'errorType': error.runtimeType.toString(),
-      });
-      if (!responseStarted) request.response.statusCode = HttpStatus.badGateway;
-      try {
-        await request.response.close();
-      } catch (_) {
-        // The upstream timeout may happen after response headers were sent.
+
+      expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
+      // 首个正文块到达之前仍可以返回 502。逐块写入保留背压，不缓存整段。
+      stage = 'body';
+      await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
+        stage = 'downstream';
+        if (!committed && expected != null) response.contentLength = expected;
+        committed = true;
+        response.add(chunk);
+        await response.flush().timeout(_mediaBodyTimeout);
+        bytes += chunk.length;
+        stage = 'body';
       }
+      if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
+      stage = 'downstream';
+      committed = true;
+      await response.close().timeout(_mediaBodyTimeout);
+      success = true;
+    } catch (error) {
+      errorType = error.runtimeType.toString();
+      cancelled = _closing || stage == 'downstream';
+      upstreamRequest?.done.ignore();
+      upstreamRequest?.abort();
+      try {
+        if (!committed) {
+          response.headers.removeAll(HttpHeaders.contentRangeHeader);
+          response.statusCode = HttpStatus.badGateway;
+        }
+        await response.close().timeout(_mediaBodyTimeout);
+      } catch (_) {
+        // 已提交的短正文只能关闭连接，不能改写为新的 HTTP 响应。
+      }
+    } finally {
+      if (cancelled) {
+        mediaCancelled++;
+      } else if (success) {
+        mediaSuccesses++;
+        consecutiveMediaFailures = 0;
+      } else {
+        mediaFailures++;
+        consecutiveMediaFailures++;
+      }
+      lastMediaStatusCode = status;
+      lastMediaBytes = bytes;
+      lastMediaExpectedBytes = expected;
+      lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
+      lastMediaErrorStage = success ? null : stage;
+      lastMediaErrorType = errorType;
+      DiagnosticsStore.record('hls_segment', {
+        'requestId': id,
+        'host': sourceUri.host,
+        'statusCode': status,
+        'elapsedMs': lastMediaDurationMs,
+        'bytes': bytes,
+        'expectedBytes': expected,
+        'success': success,
+        'cancelled': cancelled,
+        if (!success) 'stage': stage,
+        if (errorType != null) 'errorType': errorType,
+      });
     }
+  }
+
+  // Future.timeout 不会撤销底层 getUrl。迟到的请求必须主动归还连接池。
+  Future<HttpClientRequest> _open(Uri uri, Duration timeout) {
+    var expired = false;
+    return _client.getUrl(uri).then((request) {
+      if (expired) {
+        request.done.ignore();
+        request.abort();
+      }
+      return request;
+    }).timeout(timeout, onTimeout: () {
+      expired = true;
+      throw TimeoutException('connect');
+    });
   }
 
   void _recordCandidate(int index, int statusCode, DateTime startedAt, bool success, {String? error}) {
@@ -400,25 +484,47 @@ class LocalHlsProxy {
     });
   }
 
-  Future<_HlsManifest> _fetchManifest(Uri uri, TvStream stream) async {
-    final request = await _client.getUrl(uri).timeout(const Duration(seconds: 3));
+  Future<_HlsManifest> _fetchManifest(Uri uri, TvStream stream, DateTime deadline) async {
+    Duration remaining() {
+      final time = deadline.difference(DateTime.now());
+      if (time <= Duration.zero) throw TimeoutException('manifest_total_timeout');
+      return time;
+    }
+
+    final request = await _open(uri, remaining());
     request.headers.set(HttpHeaders.userAgentHeader, stream.headers['User-Agent'] ?? stream.headers['user-agent'] ?? 'qqlive');
     request.headers.set(HttpHeaders.refererHeader, stream.headers['Referer'] ?? stream.headers['referer'] ?? 'https://live.cctv.cn/');
     request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.apple.mpegurl, */*');
     request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    final response = await request.close().timeout(const Duration(seconds: 3));
-    final body = await response.fold<BytesBuilder>(BytesBuilder(), (builder, chunk) {
-      builder.add(chunk);
-      return builder;
-    }).timeout(const Duration(seconds: 3)).then((builder) => builder.takeBytes());
+    late final HttpClientResponse response;
+    final body = BytesBuilder();
+    try {
+      final headerTimeout = remaining();
+      response = await request.close().timeout(headerTimeout, onTimeout: () => throw TimeoutException('manifest_headers'));
+      // 使用绝对截止时间，避免慢速小块响应不断延长整个清单的等待。
+      final iterator = StreamIterator<List<int>>(response);
+      try {
+        while (true) {
+          final bodyTimeout = remaining();
+          if (!await iterator.moveNext().timeout(bodyTimeout, onTimeout: () => throw TimeoutException('manifest_body'))) break;
+          body.add(iterator.current);
+        }
+      } finally {
+        await iterator.cancel();
+      }
+    } catch (_) {
+      request.done.ignore();
+      request.abort();
+      rethrow;
+    }
     // 相对分片必须以最终重定向地址为基址。使用请求前的地址会让 CDN
     // 重定向后的 playlist 解析到错误主机，表现为有声无画面或持续卡顿。
     var effectiveUri = uri;
     for (final redirect in response.redirects) {
       effectiveUri = effectiveUri.resolve(redirect.location.toString());
     }
-    return _HlsManifest(response.statusCode, utf8.decode(body, allowMalformed: true), effectiveUri);
+    return _HlsManifest(response.statusCode, utf8.decode(body.takeBytes(), allowMalformed: true), effectiveUri);
   }
 
   _HlsVariant? _firstVariant(String text, Uri base, TvQuality quality) {

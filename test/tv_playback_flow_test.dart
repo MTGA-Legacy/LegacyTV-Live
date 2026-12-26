@@ -205,6 +205,99 @@ void main() {
     store.dispose();
   });
 
+  test('重试时不重开失效的内存地址或近期缓存，待新地址就绪再启动', () async {
+    final provider = _DelayedProvider();
+    const old = TvStream(url: 'http://127.0.0.1/old.m3u8');
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'one', name: '频道', cnlid: 'one', channelNumber: 1)
+      ..stream = old;
+    addTearDown(store.dispose);
+    await TvPreferences.saveRecentRequest('test', 'one', {
+      'savedAt': DateTime.now().toIso8601String(),
+      'stream': old.toJson(),
+    });
+    final retry = store.retryCurrentStream();
+    await Future<void>.delayed(Duration.zero);
+    expect(store.stream, isNull);
+    expect(store.resolving, isTrue);
+    provider.release.complete();
+    await retry;
+    expect(store.stream?.url, endsWith('refreshed.m3u8'));
+    expect(store.streamNeedsRestart, isTrue);
+  });
+
+  test('直播启动拒绝回看缓存，关闭自动重试时无地址不安排下一次请求', () async {
+    final provider = _FakeProvider()..returnEmpty = true;
+    final store = TvStore(provider: provider)
+      ..current = const TvChannel(id: 'one', name: '频道', cnlid: 'one', channelNumber: 1);
+    addTearDown(store.dispose);
+    await TvPreferences.saveRecentRequest('test', 'one', {
+      'savedAt': DateTime.now().toIso8601String(),
+      'stream': const TvStream(url: 'http://127.0.0.1/replay.m3u8', catchup: true).toJson(),
+    });
+    store.setAutoRetry(false);
+    await store.resolveCurrent();
+    expect(store.stream, isNull);
+    expect(store.nextRefreshAt, isNull);
+  });
+
+  test('分片转发保留 Range 和 206 元数据，按完整响应结算一次', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(url: 'http://127.0.0.1:${upstream.port}/index.m3u8');
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    final firstChunk = Completer<void>();
+    final finish = Completer<void>();
+    upstream.listen((request) async {
+      final response = request.response;
+      if (request.uri.path.endsWith('.m3u8')) {
+        response.write('#EXTM3U\n#EXTINF:5,\npart.ts\n');
+      } else if (request.headers.value(HttpHeaders.rangeHeader) == 'bytes=2-5') {
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 2-5/8');
+        response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        response.contentLength = 4;
+        response.add([2, 3]);
+        await response.flush();
+        firstChunk.complete();
+        await finish.future;
+        response.add([4, 5]);
+      } else {
+        response.statusCode = HttpStatus.notFound;
+      }
+      await response.close();
+    });
+    await proxy.start();
+    final manifest = await (await client.getUrl(Uri.parse(proxy.playlistUrl!))).close();
+    final media = Uri.parse((await manifest.transform(utf8.decoder).join()).trim().split('\n').last);
+    final outbound = await client.getUrl(media);
+    outbound.headers.set(HttpHeaders.rangeHeader, 'bytes=2-5');
+    final pending = outbound.close();
+    await firstChunk.future.timeout(const Duration(seconds: 3));
+    expect(proxy.mediaSuccesses, 0);
+    finish.complete();
+    final partial = await pending;
+    expect(partial.statusCode, 206);
+    expect(partial.headers.value(HttpHeaders.contentRangeHeader), 'bytes 2-5/8');
+    expect(partial.headers.value(HttpHeaders.acceptRangesHeader), 'bytes');
+    expect(await partial.expand((chunk) => chunk).toList(), [2, 3, 4, 5]);
+    final missing = await (await client.getUrl(media)).close();
+    expect(missing.statusCode, 404);
+    await missing.drain<void>();
+    await Future<void>.delayed(Duration.zero);
+    expect(proxy.mediaRequests, 2);
+    expect(proxy.mediaSuccesses, 1);
+    expect(proxy.mediaFailures, 1);
+    expect(proxy.consecutiveMediaFailures, 1);
+  });
+
   test('本地 HLS 地址保持固定并在请求时使用最新直播清单', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final upstreamRoot = 'http://127.0.0.1:${upstream.port}/channel/';

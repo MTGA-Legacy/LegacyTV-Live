@@ -31,15 +31,11 @@ class TvPlayerController extends ChangeNotifier {
   int _generation = 0;
   TvStream? _activeStream;
   int _candidateIndex = 0;
-  bool _fallbackInFlight = false;
-  bool _refreshRecoveryInFlight = false;
+  bool _acceptEvents = false;
   bool _backgroundPaused = false;
-  bool _completionRecoveryInFlight = false;
-  bool _completionReported = false;
   bool _liveStreamEnded = false;
   bool _bufferingState = false;
   DateTime? _bufferingSince;
-  bool _stallRecoveryInFlight = false;
   DateTime? _zeroVideoFpsSince;
   DateTime? _playRequestedAt;
   int? firstVideoFrameDelayMs;
@@ -60,7 +56,6 @@ class TvPlayerController extends ChangeNotifier {
   // avformat_find_stream_info 阶段直接拒绝 H.264 视频轨，表现为有地址、
   // 有分片但永远没有首帧。保留构建实际支持的轻量调优项。
   String codecTuning = 'fast=1;threads=2;framedrop=1';
-  int _lastProxyMediaFailures = 0;
   Duration _lastPosition = Duration.zero;
   DateTime? _lastPositionChangedAt;
   String? _lastNativeEvent;
@@ -73,7 +68,6 @@ class TvPlayerController extends ChangeNotifier {
   Future<void>? _disposeFuture;
   Future<void>? _backgroundPauseFuture;
   bool _mutedForBackground = false;
-  Future<void>? _streamResetFuture;
   DateTime? _lastRefreshRecoveryAt;
 
   // API28 ARM64 虚拟机实测 HLS 首次输入探测约需 21 秒：清单和首个
@@ -85,13 +79,14 @@ class TvPlayerController extends ChangeNotifier {
   bool get hardwareDecodeEnabled => false;
   bool get hardwareDecodeFallback => false;
   bool get backgroundPaused => _backgroundPaused;
-  Duration get currentPosition => player.currentPos;
-  Duration get bufferPosition => player.bufferPos;
-  int get bufferPercent => player.bufferPercent;
-  bool get buffering => player.isBuffering || _bufferingState;
-  bool get audioRendered => player.value.audioRenderStart;
-  bool get videoRendered => player.value.videoRenderStart;
-  bool get completed => player.value.completed || player.state == FijkState.completed;
+  int get attempt => _generation;
+  Duration get currentPosition => _acceptEvents ? player.currentPos : Duration.zero;
+  Duration get bufferPosition => _acceptEvents ? player.bufferPos : Duration.zero;
+  int get bufferPercent => _acceptEvents ? player.bufferPercent : 0;
+  bool get buffering => _acceptEvents && (player.isBuffering || _bufferingState);
+  bool get audioRendered => _acceptEvents && player.value.audioRenderStart;
+  bool get videoRendered => _acceptEvents && player.value.videoRenderStart;
+  bool get completed => state == TvPlaybackState.completed || (_acceptEvents && player.state == FijkState.completed);
   String? get lastNativeEvent => _lastNativeEvent;
   bool get liveStreamEnded => _liveStreamEnded;
   int? get positionAgeMs {
@@ -121,33 +116,34 @@ class TvPlayerController extends ChangeNotifier {
   int? get videoFpsStallAgeMs => _zeroVideoFpsSince == null ? null : DateTime.now().difference(_zeroVideoFpsSince!).inMilliseconds;
   String get diagnosis {
     if (completed && _activeStream?.catchup == true) return 'catchup_completed';
+    if (_backgroundPaused || state == TvPlaybackState.idle) return 'idle';
+    if (state == TvPlaybackState.error) return 'player_error';
     if (_liveStreamEnded) return 'live_stream_ended';
     final proxy = hlsProxy?.diagnostics;
     final manifestStatus = (proxy?['lastManifestStatusCode'] as num?)?.toInt();
     final manifestFailures = (proxy?['consecutiveManifestFailures'] as num?)?.toInt() ?? 0;
-    if (!videoRendered && manifestFailures > 0 && (manifestStatus == 401 || manifestStatus == 403)) return 'cdn_manifest_forbidden';
+    if (_acceptEvents && !videoRendered && manifestFailures > 0 && (manifestStatus == 401 || manifestStatus == 403)) return 'cdn_manifest_forbidden';
     final mediaStatus = (proxy?['lastMediaStatusCode'] as num?)?.toInt();
     final mediaFailures = (proxy?['consecutiveMediaFailures'] as num?)?.toInt() ?? 0;
-    if (mediaFailures > 0 && (mediaStatus == 401 || mediaStatus == 403)) return 'cdn_media_forbidden';
+    if (_acceptEvents && (!rendered || videoStalled) && mediaFailures > 0 && (mediaStatus == 401 || mediaStatus == 403)) return 'cdn_media_forbidden';
     if (audioVideoStalled) return 'audio_video_stalled';
     if (videoOutputStalled) return 'video_decode_stalled';
     if (state == TvPlaybackState.loading && !rendered) return buffering ? 'network_buffering' : 'player_starting';
     if (state == TvPlaybackState.loading && buffering) return 'network_buffering';
     if (videoStalled && buffering) return 'network_buffering';
     if (videoStalled) return 'video_decode_stalled';
-    if (state == TvPlaybackState.error) return 'player_error';
     return 'healthy';
   }
 
   TvPlayerController({this.hlsProxy, this.refreshStream});
 
   Future<void> initialize() async {
-    if (_initialized) return;
+    if (_initialized || _disposed) return;
     _initialized = true;
-    _disposed = false;
     player.addListener(_onPlayerChanged);
     _positionSubscription = player.onCurrentPosUpdate.listen(_onPositionUpdate);
     _bufferStateSubscription = player.onBufferStateUpdate.listen((buffering) {
+      if (!_acceptEvents) return;
       _bufferingState = buffering;
       if (buffering) {
         _bufferingSince ??= DateTime.now();
@@ -158,6 +154,7 @@ class TvPlayerController extends ChangeNotifier {
       if (!_disposed && !_backgroundPaused) notifyListeners();
     });
     _bufferPercentSubscription = player.onBufferPercentUpdate.listen((percent) {
+      if (!_acceptEvents) return;
       DiagnosticsStore.record('buffer_percent', {'percent': percent});
     });
     _metricsTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_sampleVideoMetrics()));
@@ -169,16 +166,18 @@ class TvPlayerController extends ChangeNotifier {
   bool autoRetry = true;
 
   void _onPositionUpdate(Duration position) {
-    if (position != _lastPosition) {
+    if (_acceptEvents && position != _lastPosition) {
       _lastPosition = position;
       _lastPositionChangedAt = DateTime.now();
     }
   }
 
   Future<void> _sampleVideoMetrics() async {
-    if (_disposed || _backgroundPaused || (state != TvPlaybackState.playing && state != TvPlaybackState.loading) || (!rendered && !audioRendered)) return;
+    if (!_acceptEvents || !rendered || state != TvPlaybackState.playing) return;
+    final generation = _generation;
     try {
       final metrics = await player.getVideoMetrics();
+      if (!_acceptEvents || generation != _generation) return;
       videoDecodeFps = (metrics['videoDecodeFps'] as num?)?.toDouble() ?? 0;
       videoOutputFps = (metrics['videoOutputFps'] as num?)?.toDouble() ?? 0;
       videoCachedDurationMs = (metrics['videoCachedDurationMs'] as num?)?.toInt();
@@ -210,9 +209,8 @@ class TvPlayerController extends ChangeNotifier {
       }
       final proxyDiagnostics = hlsProxy?.diagnostics;
       final proxyMediaFailures = (proxyDiagnostics?['consecutiveMediaFailures'] as num?)?.toInt() ?? 0;
-      final proxyFailureRaised = proxyMediaFailures > _lastProxyMediaFailures;
-      _lastProxyMediaFailures = proxyMediaFailures;
       DiagnosticsStore.record('player_metrics', {
+        'generation': generation,
         'videoDecodeFps': videoDecodeFps,
         'videoOutputFps': videoOutputFps,
         'videoCachedDurationMs': videoCachedDurationMs,
@@ -230,14 +228,23 @@ class TvPlayerController extends ChangeNotifier {
         'buffering': buffering,
         'proxyMediaFailures': proxyMediaFailures,
       });
-      final prolongedBuffering = rendered && bufferingAgeMs != null && bufferingAgeMs! >= 8000;
-      final proxyMediaFailed = rendered && proxyMediaFailures >= 2 && proxyFailureRaised;
-      final stalledWithoutBuffer = rendered && videoStalled && !buffering;
-      // 即使底层仍报告少量视频帧，视频时间轴持续停住也需要恢复。
-      // 这正是老电视常见的“音频继续、画面冻结”形态；恢复函数自身
-      // 有 6 秒冷却，避免把正常的短暂抖动变成频繁重播。
-      if ((videoOutputStalled || audioVideoStalled || stalledWithoutBuffer || prolongedBuffering || proxyMediaFailed) && autoRetry) {
-        await _recoverVideoStall();
+      // 分片重试和缓冲通知都可能发生在正常播放中。只在持续无进度
+      // 或解码与输出同时停住时重连，首帧前仅由起播计时器负责。
+      final reason = recoveryReason(
+        positionAgeMs: positionAgeMs ?? 0,
+        buffering: buffering,
+        bufferingAgeMs: bufferingAgeMs ?? 0,
+        outputStalled: videoOutputStalled,
+      );
+      if (reason != null) {
+        DiagnosticsStore.record(autoRetry ? 'video_stall_recovery' : 'video_stall', {
+          'generation': generation,
+          'reason': reason,
+          'positionMs': currentPosition.inMilliseconds,
+          'videoOutputFps': videoOutputFps,
+          'buffering': buffering,
+        });
+        _recover(generation, reason);
       }
       if (!_disposed) notifyListeners();
     } catch (error) {
@@ -245,146 +252,74 @@ class TvPlayerController extends ChangeNotifier {
     }
   }
 
-  Future<void> _recoverVideoStall() async {
-    if (_stallRecoveryInFlight || _disposed || _backgroundPaused) return;
-    final now = DateTime.now();
-    final lastRecovery = _lastRefreshRecoveryAt;
-    if (lastRecovery != null && now.difference(lastRecovery) < const Duration(seconds: 6)) {
-      DiagnosticsStore.record('video_stall_recovery_suppressed', {
-        'cooldownMs': 6000 - now.difference(lastRecovery).inMilliseconds,
-      });
-      return;
+  @visibleForTesting
+  static String? recoveryReason({
+    required int positionAgeMs,
+    required bool buffering,
+    required int bufferingAgeMs,
+    required bool outputStalled,
+  }) {
+    if (buffering) {
+      return bufferingAgeMs >= 8000 && positionAgeMs >= 8000 ? '持续缓冲且进度停滞' : null;
     }
-    _lastRefreshRecoveryAt = now;
-    final generation = _generation;
-    _stallRecoveryInFlight = true;
-    _zeroVideoFpsSince = null;
-    DiagnosticsStore.record('video_stall_recovery', {
-      'generation': generation,
-      'videoDecodeFps': videoDecodeFps,
-      'videoOutputFps': videoOutputFps,
-      'positionMs': currentPosition.inMilliseconds,
-      'buffering': buffering,
+    if (outputStalled) return '视频解码和输出停滞';
+    return positionAgeMs >= 6000 ? '播放进度停滞' : null;
+  }
+
+  // 所有原生写操作走同一条队列。失败后的新操作仍可执行，不能在队列
+  // 内等待另一个排在自己后面的播放请求。
+  Future<void> _enqueue(Future<void> Function() operation) {
+    return _queue = _queue.then<void>((_) => operation(), onError: (Object error, StackTrace stack) {
+      _logger.warning('上一次播放器操作失败：${error.runtimeType}');
+      return operation();
     });
-    _logger.warning('视频解码帧率连续为零，尝试恢复播放');
-    try {
-      final candidates = _activeStream?.candidates ?? const <String>[];
-      if (autoRetry && _candidateIndex + 1 < candidates.length) {
-        await _tryNextCandidate(generation, '视频画面停滞');
-        return;
-      }
-      if (player.isPlayable()) await player.pause();
-      state = TvPlaybackState.loading;
-      rendered = false;
-      notifyListeners();
-      await refreshStream?.call();
-      if (generation == _generation) {
-        // TvStore 在刷新成功后会通知页面重建播放器。地址请求完成时新
-        // 播放任务通常还没有首帧，不能用 rendered=false 把正常恢复判成
-        // error；后续 play() 的起播 watchdog 会统一判断真正的失败。
-        DiagnosticsStore.record('video_stall_refresh_requested', {});
-        if (generation == _generation && !_disposed && !rendered) {
-          _startRecoveryWatchdog(generation, '视频画面停滞，重新连接超时');
-        }
-      }
-    } catch (error, stack) {
-      if (generation == _generation) {
-        try {
-          if (player.isPlayable()) await player.stop();
-        } catch (_) {
-          // Keep the original playback error for diagnostics.
-        }
-        _setError('视频画面停滞，自动恢复失败', error, stack);
-      }
-    } finally {
-      _stallRecoveryInFlight = false;
-    }
   }
 
-  Future<void> play(TvStream stream) async {
-    if (_backgroundPaused) return;
-    final generation = ++_generation;
+  int _invalidate() {
     _watchdog?.cancel();
-    // 前一次 prepare 失败不能让 Future 队列进入 rejected 状态，否则后续
-    // 切台会全部跳过。先消费旧错误，再执行本次播放。
-    _queue = _queue.then<void>(
-      (_) => _playQueued(stream, generation),
-      onError: (Object error, StackTrace stack) {
-        _logger.warning('清理上一次播放队列错误：${error.runtimeType}');
-        return _playQueued(stream, generation);
-      },
-    );
-    return _queue;
+    _acceptEvents = false;
+    return ++_generation;
   }
 
-  /// 切台、切清晰度或进入回看时，Store 会先清空 stream 再请求新地址。
-  /// 这段窗口不能继续显示旧的 Surface，也不能让旧的 prepare 任务继续
-  /// 往音频轨道写数据；把 reset 排进同一个原生操作队列，保证下一次 play
-  /// 一定发生在旧实例清理之后。
+  bool _current(int generation) => !_disposed && !_backgroundPaused && generation == _generation;
+
+  Future<void> play(TvStream stream) => _startAttempt(stream, 0);
+
   Future<void> resetForStreamChange() {
-    if (_disposed) return Future<void>.value();
-    final pending = _streamResetFuture;
-    if (pending != null) return pending;
-    ++_generation;
-    _watchdog?.cancel();
+    if (_disposed || _backgroundPaused || (_activeStream == null && state == TvPlaybackState.loading)) {
+      return _queue;
+    }
+    final generation = _invalidate();
     _activeStream = null;
-    _fallbackInFlight = false;
-    _refreshRecoveryInFlight = false;
-    _stallRecoveryInFlight = false;
-    _lastRefreshRecoveryAt = null;
     currentUrl = '';
+    _clearAttempt();
+    DiagnosticsStore.record('stream_change_reset', {});
+    notifyListeners();
+    return _enqueue(() async {
+      if (!_current(generation)) return;
+      try {
+        if (player.state != FijkState.idle && player.state != FijkState.end) await player.reset();
+      } catch (error) {
+        _logger.warning('切换播放源时重置播放器失败：${error.runtimeType}');
+      }
+    });
+  }
+
+  void _clearAttempt() {
+    state = TvPlaybackState.loading;
     errorMessage = null;
     rendered = false;
     resolution = Size.zero;
     aspectRatio = null;
-    state = TvPlaybackState.loading;
-    DiagnosticsStore.record('stream_change_reset', {});
-    notifyListeners();
-    Future<void> reset() async {
-      if (_disposed) return;
-      try {
-        if (player.state != FijkState.idle && player.state != FijkState.end) {
-          await player.reset();
-        }
-      } catch (error, stack) {
-        _logger.warning('切换播放源时重置播放器失败：${error.runtimeType}');
-        _logger.debug(stack);
-      }
-      if (!_disposed) notifyListeners();
-    }
-    final operation = _queue.then<void>((_) => reset(), onError: (Object error, StackTrace stack) {
-      _logger.warning('清理上一次播放队列错误：${error.runtimeType}');
-      return reset();
-    });
-    _queue = operation;
-    _streamResetFuture = operation.whenComplete(() {
-      _streamResetFuture = null;
-    });
-    return _streamResetFuture!;
-  }
-
-  Future<void> _playQueued(TvStream stream, int generation) async {
-    if (_disposed || generation != _generation) return;
-    state = TvPlaybackState.loading;
-    errorMessage = null;
-    rendered = false;
-    _activeStream = stream;
-    _candidateIndex = 0;
-    _fallbackInFlight = false;
-    _refreshRecoveryInFlight = false;
-    currentUrl = _candidateAt(stream, 0);
-    _completionRecoveryInFlight = false;
-    _completionReported = false;
     _liveStreamEnded = false;
     _bufferingState = false;
     _bufferingSince = null;
     _lastPosition = Duration.zero;
-    _lastPositionChangedAt = DateTime.now();
-    _playRequestedAt = DateTime.now();
+    _lastPositionChangedAt = null;
+    _playRequestedAt = null;
     firstVideoFrameDelayMs = null;
     _zeroVideoFpsSince = null;
     _videoMetricsSupported = false;
-    _lastProxyMediaFailures = 0;
     videoDecodeFps = 0;
     videoOutputFps = 0;
     videoCachedDurationMs = null;
@@ -396,15 +331,29 @@ class TvPlayerController extends ChangeNotifier {
     dropFrameRate = 0;
     videoDecoder = null;
     seekLoadDurationMs = null;
-    _stallRecoveryInFlight = false;
     _lastNativeEvent = 'prepare';
+  }
+
+  Future<void> _startAttempt(TvStream stream, int index) {
+    if (_disposed || _backgroundPaused) return Future<void>.value();
+    final generation = _invalidate();
+    _activeStream = stream;
+    _candidateIndex = index;
+    currentUrl = _candidateAt(stream, index);
+    _clearAttempt();
     notifyListeners();
-    _startPrepareWatchdog(generation);
-    try {
-      await _prepareCandidate(stream, generation);
-    } catch (error, stack) {
-      if (generation == _generation) await _tryNextCandidate(generation, '播放器启动失败', error, stack);
-    }
+    return _enqueue(() async {
+      if (!_current(generation)) return;
+      _playRequestedAt = DateTime.now();
+      _watchdog = Timer(_prepareWatchdogDuration, () {
+        if (_current(generation) && !rendered) _recover(generation, '起播超时');
+      });
+      try {
+        await _prepareCandidate(stream, generation);
+      } catch (error, stack) {
+        _recover(generation, '播放器启动失败', error, stack);
+      }
+    });
   }
 
   String _candidateAt(TvStream stream, int index) {
@@ -413,9 +362,17 @@ class TvPlayerController extends ChangeNotifier {
   }
 
   Future<void> _prepareCandidate(TvStream stream, int generation) async {
-    if (generation != _generation || _disposed || _backgroundPaused) return;
+    if (!_current(generation)) return;
+    final nativeId = await player.id;
+    if (!_current(generation)) return;
+    if (nativeId < 0) {
+      _setError('无法创建原生播放器');
+      return;
+    }
     if (player.state != FijkState.idle) await player.reset();
+    if (!_current(generation)) return;
     await _applyOptions(quality: stream.quality);
+    if (!_current(generation)) return;
     final referer = stream.headers['Referer'] ?? stream.headers['referer'] ?? '';
     currentUrl = _candidateAt(stream, _candidateIndex);
     await player.setOption(FijkOption.formatCategory, 'referer', referer);
@@ -427,88 +384,60 @@ class TvPlayerController extends ChangeNotifier {
     final proxyUrl = hlsProxy?.playlistUrlFor(_candidateIndex);
     await player.setDataSource(proxyUrl ?? currentUrl);
     if (generation != _generation) return;
+    _acceptEvents = true;
     await player.prepareAsync();
-    if (generation != _generation) return;
   }
 
-  void _startPrepareWatchdog(int generation) {
-    _watchdog?.cancel();
-    _watchdog = Timer(_prepareWatchdogDuration, () {
-      if (!_disposed && generation == _generation && !rendered) unawaited(_tryNextCandidate(generation, '起播超时'));
-    });
-  }
-
-  void _startRecoveryWatchdog(int generation, String message) {
-    _watchdog?.cancel();
-    _watchdog = Timer(_prepareWatchdogDuration, () {
-      if (!_disposed && generation == _generation && !rendered && !_refreshRecoveryInFlight) {
-        _setError(message, null, null);
-      }
-    });
-  }
-
-  Future<void> _tryNextCandidate(int generation, String message, [Object? error, StackTrace? stack]) async {
-    if (_fallbackInFlight || generation != _generation || _disposed) return;
+  void _recover(int generation, String reason, [Object? error, StackTrace? stack]) {
     final stream = _activeStream;
-    if (!autoRetry || stream == null || _candidateIndex + 1 >= stream.candidates.length) {
-      if (autoRetry && refreshStream != null && !_refreshRecoveryInFlight) {
-        final now = DateTime.now();
-        final lastRefresh = _lastRefreshRecoveryAt;
-        if (lastRefresh != null && now.difference(lastRefresh) < const Duration(seconds: 6)) {
-          DiagnosticsStore.record('playback_retry_suppressed', {
-            'reason': message,
-            'cooldownMs': 6000 - now.difference(lastRefresh).inMilliseconds,
-          });
-          if (state != TvPlaybackState.error) _setError('直播流暂时不可用，等待地址冷却', error, stack);
-          return;
-        }
-        _lastRefreshRecoveryAt = now;
-        _refreshRecoveryInFlight = true;
-        _watchdog?.cancel();
-        state = TvPlaybackState.loading;
-        rendered = false;
-        errorMessage = null;
-        DiagnosticsStore.record('playback_retry_refresh', {
-          'generation': generation,
-          'reason': message,
-          'candidateCount': stream?.candidates.length ?? 0,
-        });
-        try {
-          await refreshStream!.call();
-          // Store 成功刷新后会通知页面启动新的 play()，但地址请求完成时
-          // 新播放器通常还没有首帧。不要在这里提前置 error，交给起播
-          // watchdog 和下一轮地址刷新判断真正失败。
-          if (generation == _generation && !_disposed) {
-            notifyListeners();
-            if (!rendered) _startRecoveryWatchdog(generation, message);
-          }
-        } catch (refreshError, refreshStack) {
-          if (generation == _generation && !_disposed) {
-            _setError('播放地址刷新失败', refreshError, refreshStack);
-          }
-        } finally {
-          _refreshRecoveryInFlight = false;
-        }
+    if (!_current(generation) || stream == null) return;
+    if (!autoRetry) {
+      _setError(reason, error, stack);
+      return;
+    }
+    if (_candidateIndex + 1 < stream.candidates.length) {
+      _logger.warning('$reason，切换第 ${_candidateIndex + 2} 个播放地址');
+      unawaited(_startAttempt(stream, _candidateIndex + 1));
+      return;
+    }
+    if (refreshStream == null) {
+      _setError(reason, error, stack);
+      return;
+    }
+    // 刷新会同步通知页面调用 play。先使本轮事件失效，再离开原生队列请求地址。
+    final pending = _invalidate();
+    state = TvPlaybackState.loading;
+    rendered = false;
+    // 冷却期间也要停止已超时的原生准备，避免迟到的音频在黑屏下继续播放。
+    unawaited(_enqueue(() async {
+      if (!_current(pending) || player.state == FijkState.idle || player.state == FijkState.end) return;
+      try {
+        await player.reset();
+      } catch (resetError) {
+        _logger.warning('重连前重置失败：${resetError.runtimeType}');
+      }
+    }));
+    notifyListeners();
+    final previous = _lastRefreshRecoveryAt;
+    final elapsed = previous == null ? 6000 : DateTime.now().difference(previous).inMilliseconds;
+    final delay = Duration(milliseconds: elapsed >= 6000 ? 0 : 6000 - elapsed);
+    _watchdog = Timer(delay, () async {
+      if (!_current(pending)) return;
+      if (!autoRetry) {
+        _setError(reason, error, stack);
         return;
       }
-      _setError(message, error, stack);
-      return;
-    }
-    _fallbackInFlight = true;
-    _watchdog?.cancel();
-    _startPrepareWatchdog(generation);
-    _candidateIndex++;
-    rendered = false;
-    _logger.warning('$message，切换第 ${_candidateIndex + 1} 个播放地址');
-    try {
-      await _prepareCandidate(stream, generation);
-    } catch (nextError, nextStack) {
-      _fallbackInFlight = false;
-      await _tryNextCandidate(generation, '备用播放地址启动失败', nextError, nextStack);
-      return;
-    }
-    _fallbackInFlight = false;
-    _refreshRecoveryInFlight = false;
+      _lastRefreshRecoveryAt = DateTime.now();
+      DiagnosticsStore.record('playback_retry_refresh', {'generation': pending, 'reason': reason});
+      _watchdog = Timer(_prepareWatchdogDuration, () {
+        if (_current(pending)) _setError('重新获取播放地址超时');
+      });
+      try {
+        await refreshStream!();
+      } catch (refreshError, refreshStack) {
+        if (_current(pending)) _setError('播放地址刷新失败', refreshError, refreshStack);
+      }
+    });
   }
 
   Future<void> _applyOptions({TvQuality quality = TvQuality.high}) async {
@@ -529,7 +458,7 @@ class TvPlayerController extends ChangeNotifier {
       ..setFormatOption('reconnect', 1)
       // infbuf=1 会让输入缓存无限增长；在 API19 电视上会表现为先能播，
       // 几十秒后音视频一起停住。使用有限缓存配合轻度丢帧，避免内存堆积。
-      ..setFormatOption('max-buffer-size', maxBufferBytes)
+      ..setPlayerOption('max-buffer-size', maxBufferBytes)
       // 直播流的首个关键帧可能晚于首个音频包。打开 IJK 缓冲，避免软件
       // 解码器在关键帧到达前把损坏帧直接送到 SurfaceTexture。
       ..setPlayerOption('packet-buffering', 1)
@@ -543,18 +472,15 @@ class TvPlayerController extends ChangeNotifier {
       ..setCodecOption('threads', 2)
       ..setPlayerOption('mediacodec', 0)
       ..setPlayerOption('start-on-prepared', 1);
-    try {
-      await player.applyOptions(options);
-    } catch (error, stack) {
-      _logger.error('下发软件解码选项失败', error, stack);
-    }
+    await player.applyOptions(options);
   }
 
   void _onPlayerChanged() {
-    if (_disposed || _backgroundPaused) return;
+    if (!_acceptEvents) return;
     final value = player.value;
     _lastNativeEvent = player.state.name;
     DiagnosticsStore.record('player_state', {
+      'generation': _generation,
       'state': player.state.name,
       'audioRendered': value.audioRenderStart,
       'videoRendered': value.videoRenderStart,
@@ -564,11 +490,19 @@ class TvPlayerController extends ChangeNotifier {
       'buffering': player.isBuffering,
     });
     final position = player.currentPos;
-    if (position != _lastPosition) {
+    if (_acceptEvents && position != _lastPosition) {
       _lastPosition = position;
       _lastPositionChangedAt = DateTime.now();
     }
-    if (value.videoRenderStart && !rendered) {
+    final size = value.size;
+    if (size != null && size.width > 0 && size.height > 0 && size != resolution) {
+      resolution = size;
+      aspectRatio = size.aspectRatio;
+      if (rendered) notifyListeners();
+    }
+    final ready = player.state == FijkState.prepared || player.state == FijkState.started;
+    if (ready && value.videoRenderStart && !rendered) {
+      _lastPositionChangedAt = DateTime.now();
       rendered = true;
       // 只有真正拿到首帧才结束错误恢复冷却；失败的重试不能通过重新
       // prepare 把冷却时间清零，否则 CDN 403 会再次形成请求风暴。
@@ -582,90 +516,53 @@ class TvPlayerController extends ChangeNotifier {
       _logger.info('首帧已渲染');
       notifyListeners();
     }
-    final size = value.size;
-    if (size != null && size.width > 0 && size.height > 0) {
-      resolution = size;
-      aspectRatio = size.aspectRatio;
-    }
-    if (player.state == FijkState.idle || player.state == FijkState.initialized || player.state == FijkState.asyncPreparing || (player.state == FijkState.prepared && !value.videoRenderStart)) {
-      if (state != TvPlaybackState.loading && state != TvPlaybackState.completed) {
-        state = TvPlaybackState.loading;
-        notifyListeners();
-      }
-    }
-    if ((player.state == FijkState.prepared || player.state == FijkState.started) && value.videoRenderStart) {
-      if (state != TvPlaybackState.playing) {
-        state = TvPlaybackState.playing;
-        _watchdog?.cancel();
-        notifyListeners();
-      }
-    }
     if (player.state == FijkState.completed) {
-      if (_activeStream?.catchup == true && !_completionReported) {
-        _completionReported = true;
+      if (_activeStream?.catchup == true) {
+        _invalidate();
         state = TvPlaybackState.completed;
         errorMessage = '回看已结束';
-        _logger.info('回看播放结束');
         notifyListeners();
-      } else if (!_completionRecoveryInFlight) {
-        _completionRecoveryInFlight = true;
+      } else {
         _liveStreamEnded = true;
-        _logger.warning('直播流意外结束，准备重新连接');
         DiagnosticsStore.record('live_stream_ended', {'positionMs': player.currentPos.inMilliseconds});
-        notifyListeners();
-        unawaited(_recoverCompletedLive());
+        _recover(_generation, '直播流意外结束');
       }
-    }
-    if (player.state == FijkState.error) unawaited(_tryNextCandidate(_generation, '直播流播放失败'));
-  }
-
-  Future<void> _recoverCompletedLive() async {
-    final generation = _generation;
-    if (_activeStream == null || _disposed || _backgroundPaused) return;
-    try {
-      state = TvPlaybackState.loading;
-      rendered = false;
-      notifyListeners();
-      await refreshStream?.call();
-      if (generation == _generation) DiagnosticsStore.record('live_stream_refresh_requested', {});
-    } catch (error, stack) {
-      if (generation == _generation) _setError('直播流结束后恢复失败', error, stack);
-    } finally {
-      _completionRecoveryInFlight = false;
+    } else if (player.state == FijkState.error) {
+      _recover(_generation, '直播流播放失败');
     }
   }
 
   void _setError(String message, [Object? error, StackTrace? stack]) {
-    _watchdog?.cancel();
+    _invalidate();
+    rendered = false;
     state = TvPlaybackState.error;
     errorMessage = message;
     _logger.error(message, error, stack);
+    final generation = _generation;
+    unawaited(_enqueue(() async {
+      final nativeId = await player.id;
+      if (nativeId < 0 || !_current(generation)) return;
+      if (player.state == FijkState.idle || player.state == FijkState.end) return;
+      try {
+        await player.reset();
+      } catch (resetError) {
+        _logger.warning('错误状态下重置失败：${resetError.runtimeType}');
+      }
+    }));
     notifyListeners();
   }
 
   /// 后台时停止原生播放；回到前台后获取新地址并启动一个播放器实例。
   Future<void> pauseForBackground() {
     if (_disposed) return Future<void>.value();
-    if (_backgroundPaused) return _backgroundPauseFuture ?? Future<void>.value();
     _backgroundPaused = true;
-    _generation++;
-    _watchdog?.cancel();
+    _invalidate();
     _metricsTimer?.cancel();
-    // 页面在生命周期回调前可能已经排入 stream reset。后台停止也必须
-    // 使用同一条原生操作队列，避免 reset/prepare 与 stop 并发触发 API19
-    // IJK 的 native 状态竞态。
-    final operation = _queue.then<void>(
-      (_) => _stopForBackground(),
-      onError: (Object error, StackTrace stack) {
-        _logger.warning('清理播放队列错误，继续后台停止：${error.runtimeType}');
-        return _stopForBackground();
-      },
-    );
-    _queue = operation;
-    return _backgroundPauseFuture = operation;
+    return _backgroundPauseFuture ??= _enqueue(_stopForBackground);
   }
 
   Future<void> _stopForBackground() async {
+    if (await player.id < 0) return;
     final nativeState = player.state;
     // 先静音再停止。老 IJK 在 stop/reset 返回后可能还有一小段音频尾巴，
     // 这一步保证切到后台后不会继续出声；恢复前台时再恢复音量。
@@ -706,35 +603,32 @@ class TvPlayerController extends ChangeNotifier {
 
   /// 回到前台后恢复暂停的播放器；若播放器已进入错误态，由地址刷新触发重新播放。
   Future<void> resumeFromBackground() async {
-    await _backgroundPauseFuture;
     if (_disposed || !_backgroundPaused) return;
-    _backgroundPaused = false;
-    _backgroundPauseFuture = null;
-    if (_mutedForBackground) {
-      try {
-        await player.setVolume(1);
-      } catch (error, stack) {
-        _logger.warning('前台恢复播放器音量失败：${error.runtimeType}');
-        _logger.debug(stack);
+    final generation = _generation;
+    await _enqueue(() async {
+      _backgroundPauseFuture = null;
+      if (_disposed || !_backgroundPaused || generation != _generation) return;
+      if (_mutedForBackground) {
+        try {
+          await player.setVolume(1);
+          _mutedForBackground = false;
+        } catch (error) {
+          _logger.warning('前台恢复播放器音量失败：${error.runtimeType}');
+        }
       }
-      _mutedForBackground = false;
-    }
-    if (_metricsTimer == null || !_metricsTimer!.isActive) {
+      if (_disposed || generation != _generation) return;
+      _backgroundPaused = false;
       _metricsTimer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_sampleVideoMetrics()));
-    }
-    // TvStore resolves a fresh short-lived URL on resume; TvPage starts exactly
-    // one new player instance when that result arrives.
-    notifyListeners();
+      notifyListeners();
+    });
   }
 
   Future<void> disposePlayer() {
     if (_disposeFuture != null) return _disposeFuture!;
     _disposed = true;
     _backgroundPaused = true;
-    _generation++;
+    _invalidate();
     _activeStream = null;
-    _fallbackInFlight = false;
-    _watchdog?.cancel();
     _metricsTimer?.cancel();
     return _disposeFuture = _releasePlayer();
   }
@@ -750,7 +644,7 @@ class TvPlayerController extends ChangeNotifier {
     }
     // 不让一个仍在 prepareAsync 的旧任务跨过 release 继续创建音频轨道。
     try {
-      await _queue.timeout(const Duration(seconds: 2));
+      await _queue;
     } catch (_) {
       // 队列中的 prepare 失败不应阻止最终 release。
     }
@@ -762,6 +656,7 @@ class TvPlayerController extends ChangeNotifier {
     _bufferPercentSubscription = null;
     player.removeListener(_onPlayerChanged);
     try {
+      if (await player.id < 0) return;
       // Android 4.4 的 stop/release 有异步音频尾巴，先静音可避免返回键
       // 退出后旧 IJK 实例继续出声，重新进入时与新实例叠加。
       try {

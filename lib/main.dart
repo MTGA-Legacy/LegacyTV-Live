@@ -86,7 +86,7 @@ class _LegacyTvAppState extends State<LegacyTvApp> with WidgetsBindingObserver {
     // 先让播放器退出后台状态，再允许 Store 重新解析地址，避免刷新回调
     // 在播放器仍被挂起时被丢弃。
     await widget.player.resumeFromBackground();
-    widget.store.resumeBackgroundRefresh();
+    if (mounted && !_backgrounded && !widget.player.backgroundPaused) widget.store.resumeBackgroundRefresh();
   }
 
   @override
