@@ -1,11 +1,13 @@
-import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
 import 'dart:async';
+
+import 'package:fijkplayer_ijkfix/fijkplayer_ijkfix.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:legacytv_live/core/player/tv_player_controller.dart';
 import 'package:legacytv_live/core/tv/models.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   test('进度前进时即使缓冲标记滞留也不重播', () {
     String? reason(int age, bool buffering) => TvPlayerController.recoveryReason(
       positionAgeMs: age,
@@ -19,8 +21,8 @@ void main() {
     expect(reason(6000, false), isNotNull);
   });
 
-  testWidgets('重置隔离旧渲染和进度事件，只有新视频首帧能取消超时', (tester) async {
-    final messenger = tester.binding.defaultBinaryMessenger;
+  test('重置隔离旧渲染和进度事件，只有新视频首帧能取消超时', () async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const plugin = MethodChannel('befovy.com/fijk');
     const native = MethodChannel('befovy.com/fijkplayer/9');
     const events = MethodChannel('befovy.com/fijkplayer/event/9');
@@ -28,6 +30,7 @@ void main() {
     var source = 0;
     var prepares = 0;
     var refreshes = 0;
+    final refreshed = Completer<void>();
     Future<void> emit(int id, String event, Map<String, dynamic> data) async {
       await messenger.handlePlatformMessage(
         events.name,
@@ -55,7 +58,11 @@ void main() {
       return null;
     });
 
-    final controller = TvPlayerController(refreshStream: () async { refreshes++; });
+    final controller = TvPlayerController(refreshStream: () async {
+      refreshes++;
+      if (!refreshed.isCompleted) refreshed.complete();
+    });
+    addTearDown(controller.disposePlayer);
     await controller.initialize();
     const stream = TvStream(url: 'http://127.0.0.1/live.m3u8');
     await controller.play(stream);
@@ -80,21 +87,16 @@ void main() {
     expect(controller.buffering, isFalse);
     expect(controller.currentPosition, Duration.zero);
     expect(controller.firstVideoFrameDelayMs, isNull);
-    await tester.pump(const Duration(seconds: 36));
-    await tester.pump();
+    // 与平台消息和释放逻辑使用同一个真实事件循环。
+    await refreshed.future.timeout(const Duration(seconds: 45));
     expect(refreshes, 1);
     expect(prepares, 2);
 
     await controller.play(const TvStream(url: 'http://127.0.0.1/replay.m3u8', catchup: true));
     await state(source, FijkState.completed);
     await state(source, FijkState.completed);
-    await tester.pump(const Duration(seconds: 36));
+    await Future<void>.delayed(const Duration(seconds: 36));
     expect(controller.state, TvPlaybackState.completed);
     expect(refreshes, 1);
-    // 控制器已有的播放队列与事件订阅均在 Widget 测试的虚拟时间区创建。
-    var released = false;
-    unawaited(controller.disposePlayer().then((_) => released = true));
-    await tester.pump();
-    expect(released, isTrue, reason: '播放队列和原生事件订阅应已释放');
-  }, timeout: const Timeout(Duration(seconds: 25)));
+  }, timeout: const Timeout(Duration(seconds: 100)));
 }
