@@ -130,7 +130,9 @@ def main():
             except (OSError, ValueError) as error:
                 row = {"request_error": type(error).__name__}
                 ready = False
-            visible_candidate = ready and not row.get("backgroundPaused") and height == args.height
+            # A missing native video-size callback must not suppress the screen check.
+            # Capture whenever the player reports rendered video, and report size separately.
+            visible_candidate = ready and not row.get("backgroundPaused")
             row["screen_motion"] = False
             if visible_candidate:
                 try:
@@ -185,6 +187,8 @@ def main():
                         issues["应用进入后台"] += 1
                     if "other_resolution" in row:
                         issues["实际分辨率偏离目标"] += 1
+                    if not height:
+                        issues["缺少实际视频分辨率"] += 1
                     attempt, pos = row.get("attempt"), row.get("currentPositionMs")
                     if not isinstance(pos, int):
                         issues["缺少播放位置"] += 1

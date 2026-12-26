@@ -28,7 +28,6 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.view.Surface;
 
 import androidx.annotation.NonNull;
 
@@ -78,7 +77,6 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private TextureRegistry.SurfaceTextureEntry texture;
-    private Surface surface;
     private Media media;
     private MediaPlayer player;
     private AssetFileDescriptor asset;
@@ -144,7 +142,6 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
         if (texture == null) {
             texture = engine.createSurfaceEntry();
             if (texture == null) return -1;
-            surface = new Surface(texture.surfaceTexture());
         }
         if (player != null) attachSurface(player);
         return texture.id();
@@ -153,7 +150,7 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
     private void attachSurface(MediaPlayer activePlayer) {
         IVLCVout output = activePlayer.getVLCVout();
         if (output.areViewsAttached()) return;
-        output.setVideoSurface(surface, null);
+        output.setVideoSurface(texture.surfaceTexture());
         output.attachViews((vout, width, height, visibleWidth, visibleHeight, sarNum, sarDen) -> {
             if (player != activePlayer || width <= 0 || height <= 0) return;
             updateVideoLayout(visibleWidth > 0 ? visibleWidth : width,
@@ -197,10 +194,6 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             methods.setMethodCallHandler(null);
             events.setStreamHandler(null);
             eventSink.setDelegate(null);
-        }
-        if (surface != null) {
-            surface.release();
-            surface = null;
         }
         if (texture != null) {
             texture.release();
