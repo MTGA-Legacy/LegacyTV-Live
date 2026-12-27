@@ -154,10 +154,10 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
         // LibVLC needs a nonzero window before playback. A live TS stream can
         // render without sending a video layout callback.
         DisplayMetrics display = engine.context().getResources().getDisplayMetrics();
-        int width = Math.max(display.widthPixels, display.heightPixels);
-        int height = Math.min(display.widthPixels, display.heightPixels);
-        texture.surfaceTexture().setDefaultBufferSize(width, height);
-        output.setWindowSize(width, height);
+        int windowWidth = Math.max(display.widthPixels, display.heightPixels);
+        int windowHeight = Math.min(display.widthPixels, display.heightPixels);
+        texture.surfaceTexture().setDefaultBufferSize(windowWidth, windowHeight);
+        output.setWindowSize(windowWidth, windowHeight);
         output.setVideoSurface(texture.surfaceTexture());
         output.attachViews((vout, width, height, visibleWidth, visibleHeight, sarNum, sarDen) -> {
             if (player != activePlayer || width <= 0 || height <= 0) return;
