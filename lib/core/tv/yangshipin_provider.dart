@@ -325,6 +325,14 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         _logger.warning('${channel.name} bkliveinfo 拒绝解析（iretcode=${payloadMap == null ? 'invalid' : iretcode}，encrypt=$encryption）');
         return null;
       }
+      if (encryption != 0) {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'unsupported_encryption', candidateCount: 0, details: {
+          'quality': quality.key,
+          'defn': defn,
+          'encrypt': encryption,
+        });
+        return null;
+      }
       final urls = <String>[];
       final primary = '${payloadMap['playurl'] ?? ''}'.trim();
       if (primary.isNotEmpty) urls.add(primary);
@@ -358,7 +366,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         'candidateCount': unique.length,
       });
       if (unique.isEmpty) {
-        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, encryption == 0 ? 'empty' : 'encrypted_without_url', candidateCount: 0, details: {
+        _recordHttp('bkliveinfo', response.statusCode, requestStartedAt, 'empty', candidateCount: 0, details: {
           'quality': quality.key,
           'defn': defn,
           'iretcode': iretcode,
@@ -383,7 +391,6 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         expiresAt: _clockNow().add(Duration(seconds: catchup ? 45 : 12)),
         playbackTime: catchup ? DateTime.fromMillisecondsSinceEpoch(playbackSeconds * 1000) : null,
         catchup: catchup,
-        encrypted: encryption != 0,
         source: 'bkliveinfo',
         quality: quality,
       );
@@ -458,6 +465,7 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
         final encryption = data is Map ? int.tryParse('${data['encrypt'] ?? 0}') ?? 0 : 0;
         final url = data is Map ? '${data['playurl'] ?? ''}'.trim() : '';
         final allowed = url.isNotEmpty && _isAllowedPlaybackUrl(url);
+        final playable = allowed && code == '0' && encryption == 0;
         DiagnosticsStore.record('stream_response', {
           'endpoint': 'get_live_info',
           'phase': 'stream',
@@ -470,14 +478,18 @@ class YangshipinProvider implements TvProvider, TvProviderLifecycle {
           'hasPrimaryUrl': url.isNotEmpty,
           'primaryAllowed': allowed,
           'rawCandidateCount': url.isNotEmpty ? 1 : 0,
-          'candidateCount': allowed ? 1 : 0,
+          'candidateCount': playable ? 1 : 0,
         });
-        if (url.isNotEmpty && allowed && code == '0') {
+        if (playable) {
           _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'ok', candidateCount: 1, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption});
           _logger.info('${channel.name} 已获取直播地址（encrypt=$encryption）');
-          return TvStream(url: url, headers: const {'Referer': _referer}, encrypted: encryption != 0, source: 'get_live_info', quality: quality);
+          return TvStream(url: url, headers: const {'Referer': _referer}, source: 'get_live_info', quality: quality);
         }
-        _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'rejected', candidateCount: allowed ? 1 : 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
+        if (allowed && code == '0' && encryption != 0) {
+          _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'unsupported_encryption', candidateCount: 0, details: {'quality': quality.key, 'defn': defn, 'encrypt': encryption});
+          return null;
+        }
+        _recordHttp('get_live_info', response.statusCode, streamRequestStartedAt, 'rejected', candidateCount: 0, details: {'quality': quality.key, 'defn': defn, 'stage': 'stream', 'iretcode': code, 'encrypt': encryption, 'hasPrimaryUrl': url.isNotEmpty, 'primaryAllowed': allowed});
         _logger.warning('${channel.name} 返回无可用 playurl（iretcode=$code）');
       } catch (error, stack) {
         final startedAt = streamRequestStartedAt ?? requestStartedAt;

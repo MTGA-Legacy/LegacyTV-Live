@@ -565,7 +565,8 @@ class TvStore extends ChangeNotifier {
     if (savedAt == null || streamPayload is! Map || DateTime.now().difference(savedAt) > const Duration(seconds: 45)) return null;
     final cached = TvStream.fromJson(Map<String, dynamic>.from(streamPayload));
     // 清晰度是用户显式选择的策略，不能用另一档位的短时地址冒充当前请求。
-    if (_skipCacheUntilReady || cached.catchup || cached.quality != quality) return null;
+    if (_skipCacheUntilReady || cached.catchup || cached.quality != quality ||
+        (provider.id == 'yangshipin' && cached.encrypted)) return null;
     if (cached.url.isEmpty || (cached.expiresAt != null && !DateTime.now().isBefore(cached.expiresAt!))) return null;
     return cached;
   }

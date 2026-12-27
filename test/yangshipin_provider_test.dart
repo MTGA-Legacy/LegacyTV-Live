@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:legacytv_live/core/tv/models.dart';
 import 'package:legacytv_live/core/tv/yangshipin_provider.dart';
 
@@ -30,7 +31,7 @@ class _ResponseClient extends http.BaseClient {
 }
 
 void main() {
-  test('encrypt=2 is reported but a returned official HLS URL is still attempted', () async {
+  test('首选接口标记为加密的 HLS 不会交给播放器', () async {
     final client = _ResponseClient({
       'iretcode': 0,
       'encrypt': 2,
@@ -50,14 +51,49 @@ void main() {
 
     final stream = await provider.resolveStream(channel, quality: TvQuality.standard);
 
-    expect(stream, isNotNull);
-    expect(stream!.encrypted, isTrue);
-    expect(stream.candidates, hasLength(2));
-    expect(stream.source, 'bkliveinfo');
-    expect(client.requests, 1);
-    expect(client.lastUri?.queryParameters['defn'], 'hd');
-    final playbackSeconds = int.tryParse(client.lastUri?.queryParameters['playbacktime'] ?? '');
+    expect(stream, isNull);
+    final primary = client.uris.first;
+    expect(primary.queryParameters['defn'], 'hd');
+    final playbackSeconds = int.tryParse(primary.queryParameters['playbacktime'] ?? '');
     expect(playbackSeconds, greaterThan(0));
+  });
+
+  test('较快返回的加密直播地址不会抢占较慢的可播放辅源', () async {
+    final client = MockClient((request) async {
+      if (request.url.host == 'bkliveinfo.ysp.cctv.cn') {
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        return http.Response(jsonEncode({
+          'iretcode': 0,
+          'encrypt': 0,
+          'playurl': 'https://hlslive-test-cdn.ysp.cctv.cn/clear.m3u8',
+        }), 200);
+      }
+      final Map<String, dynamic> data;
+      switch (request.url.path) {
+        case '/v1/player/auth':
+          data = {'token': 'test-player-token', 'ts': '123'};
+          break;
+        case '/web/open/token':
+          data = {'token': 'test-sdk-token'};
+          break;
+        default:
+          expect(request.url.path, '/v1/player/get_live_info');
+          data = {
+            'iretcode': 0,
+            'encrypt': 2,
+            'playurl': 'https://hlslive-test-cdn.ysp.cctv.cn/encrypted.m3u8',
+          };
+      }
+      return http.Response(jsonEncode({'data': data}), 200);
+    });
+    final provider = YangshipinProvider(client: client);
+    const channel = TvChannel(id: 'cctv1', name: 'CCTV-1', cnlid: '2024787201', livePid: '600001859', channelNumber: 1);
+
+    final stream = await provider.resolveStream(channel);
+
+    expect(stream?.source, 'bkliveinfo');
+    expect(stream?.url, endsWith('/clear.m3u8'));
+    expect(stream?.encrypted, isFalse);
   });
 
   test('频道固定清晰度和三种备用地址字段都能解析', () async {

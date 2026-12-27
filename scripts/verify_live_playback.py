@@ -27,12 +27,13 @@ def capture_video(adb_command):
 
 
 def compare_video(frame, previous):
-    from PIL import ImageChops
+    from PIL import ImageChops, ImageStat
 
     dark_fraction = sum(frame.histogram()[:17]) / (64 * 36)
     dark = dark_fraction >= 0.98
+    flat = ImageStat.Stat(frame).stddev[0] < 4
     changed_tiles = 0
-    if previous is not None and not dark:
+    if previous is not None and not dark and not flat:
         delta = ImageChops.difference(frame, previous)
         for top in range(0, 36, 9):
             for left in range(0, 64, 16):
@@ -41,6 +42,7 @@ def compare_video(frame, previous):
                     changed_tiles += 1
     return {
         "screen_near_black": dark,
+        "screen_flat": flat,
         "screen_changed_tiles": changed_tiles,
         "screen_motion": changed_tiles >= 2,
     }
@@ -100,6 +102,7 @@ def main():
     motion_samples = 0
     visual_samples = 0
     black_samples = 0
+    flat_samples = 0
     last_proxy = {}
     start_proxy = {}
     longest_stall = 0
@@ -140,8 +143,8 @@ def main():
                     attempt = row.get("attempt")
                     previous = previous_frame if previous_frame_attempt == attempt else None
                     row.update(compare_video(frame, previous))
-                    # 黑屏与随后的出画不算节目画面变化。
-                    previous_frame = None if row["screen_near_black"] else frame
+                    # 纯灰画面和黑屏之间的全屏亮度跳变也不算节目画面变化。
+                    previous_frame = None if row["screen_near_black"] or row["screen_flat"] else frame
                     previous_frame_attempt = attempt
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     row["screen_error"] = type(error).__name__
@@ -160,6 +163,7 @@ def main():
                 if "screen_near_black" in row:
                     visual_samples += 1
                     black_samples += int(row["screen_near_black"])
+                    flat_samples += int(row["screen_flat"])
                 if row["screen_motion"]:
                     motion_samples += 1
                     last_motion = now
@@ -246,6 +250,7 @@ def main():
         "visual_samples": visual_samples,
         "motion_samples": motion_samples,
         "near_black_samples": black_samples,
+        "flat_samples": flat_samples,
         "median_output_fps": round(statistics.median(good), 2) if good else None,
         "fps_samples": fps_samples,
         "normal_samples": normal_samples,
