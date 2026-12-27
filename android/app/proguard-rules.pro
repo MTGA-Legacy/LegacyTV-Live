@@ -9,16 +9,9 @@
 # ─── @Keep 注解类 ─────────────────────────
 -keep @androidx.annotation.Keep class * { *; }
 
-# ─── ijkplayer / fijkplayer（JNI 反射调用，必须保留）─────────────
-# ijkplayer 的 Java 层大量通过 JNI 按类名+方法签名反射调用，
-# 配合下面的 -repackageclasses '' / -overloadaggressively 会被混淆破坏，
-# 导致 release 包启动或播放时崩溃（debug 关闭混淆所以不复现）。
--keep class tv.danmaku.ijk.media.player.** { *; }
+# LibVLC 的 JNI 按 Java 类名和方法签名绑定。
+-keep class org.videolan.libvlc.** { *; }
 -keep class com.example.fijkplayer_ijkfix.** { *; }
--keepnames class tv.danmaku.ijk.media.player.** { *; }
--keepclassmembers class tv.danmaku.ijk.media.player.** {
-    native <methods>;
-}
 
 # Flutter 插件入口：本项目的 FijkPlugin 实现的是新接口
 # io.flutter.embedding.engine.plugins.FlutterPlugin，上面那条旧接口规则覆盖不到。

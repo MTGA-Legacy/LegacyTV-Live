@@ -23,21 +23,24 @@
 package com.example.fijkplayer_ijkfix;
 
 import android.content.Context;
-import android.content.res.AssetManager;
-import android.graphics.SurfaceTexture;
+import android.content.res.AssetFileDescriptor;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.TextUtils;
-import android.util.Log;
-import android.view.Surface;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
 
 import androidx.annotation.NonNull;
 
-import java.io.File;
-import java.io.FileNotFoundException;
+import org.videolan.libvlc.LibVLC;
+import org.videolan.libvlc.Media;
+import org.videolan.libvlc.MediaPlayer;
+import org.videolan.libvlc.interfaces.IMedia;
+import org.videolan.libvlc.interfaces.IVLCVout;
+
 import java.io.IOException;
-import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,556 +49,558 @@ import io.flutter.plugin.common.EventChannel;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.view.TextureRegistry;
-import tv.danmaku.ijk.media.player.IMediaPlayer;
-import tv.danmaku.ijk.media.player.IjkMediaPlayer;
-import tv.danmaku.ijk.media.player.misc.IMediaDataSource;
 
+/** Adapts LibVLC to the existing Flutter playback channels. */
 public class FijkPlayer implements MethodChannel.MethodCallHandler {
+    private static final AtomicInteger NEXT_ID = new AtomicInteger();
 
-    final private static AtomicInteger atomicId = new AtomicInteger(0);
+    // Keep the state indices used by the Flutter channel.
+    private static final int IDLE = 0;
+    private static final int INITIALIZED = 1;
+    private static final int PREPARING = 2;
+    private static final int PREPARED = 3;
+    private static final int STARTED = 4;
+    private static final int PAUSED = 5;
+    private static final int COMPLETED = 6;
+    private static final int STOPPED = 7;
+    private static final int ERROR = 8;
+    private static final int END = 9;
 
-    final private static int idle = 0;
-    final private static int initialized = 1;
-    final private static int asyncPreparing = 2;
-    @SuppressWarnings("unused")
-    final private static int prepared = 3;
-    @SuppressWarnings("unused")
-    final private static int started = 4;
-    final private static int paused = 5;
-    final private static int completed = 6;
-    final private static int stopped = 7;
-    @SuppressWarnings("unused")
-    final private static int error = 8;
-    final private static int end = 9;
+    private final int id = NEXT_ID.incrementAndGet();
+    private final FijkEngine engine;
+    private final LibVLC libVlc;
+    private final boolean surfaceOnly;
+    private final MethodChannel methods;
+    private final EventChannel events;
+    private final QueuingEventSink eventSink = new QueuingEventSink();
+    private final HostOption hostOptions = new HostOption();
+    private final Map<String, Object> mediaOptions = new HashMap<>();
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    // Events formerly delivered by befovy's IjkEventListener. The blbl API19
-    // AAR uses the standard IMediaPlayer callbacks instead, so the Flutter
-    // bridge keeps the old event wire format here.
-    final private static int PREPARED = 200;
-    final private static int VIDEO_SIZE_CHANGED = 400;
-    final private static int VIDEO_RENDERING_START = 402;
-    final private static int AUDIO_RENDERING_START = 403;
-    final private static int VIDEO_ROTATION_CHANGED = 404;
-    final private static int BUFFERING_START = 500;
-    final private static int BUFFERING_END = 501;
-    final private static int BUFFERING_UPDATE = 502;
-    final private static int CURRENT_POSITION_UPDATE = 510;
-    final private static int SEEK_COMPLETE = 600;
-    final private static int PLAYBACK_STATE_CHANGED = 700;
-    final private static int ERROR = 100;
+    private TextureRegistry.SurfaceTextureEntry texture;
+    private Media media;
+    private MediaPlayer player;
+    private AssetFileDescriptor asset;
+    private int state = IDLE;
+    private int sourceId;
+    private long duration = -1;
+    private long position = -1;
+    private int videoWidth;
+    private int videoHeight;
+    private int bufferingPercent = -1;
+    private boolean buffering;
+    private boolean playRequested;
+    private boolean pauseOnVideo;
+    private boolean videoStarted;
+    private boolean audioStarted;
+    private int volume = 100;
+    private float speed = 1.0f;
+    private int repeatCount = 1;
+    private IMedia.Stats previousStats;
+    private long previousStatsAt;
 
-    final private int mPlayerId;
-    final private IjkMediaPlayer mIjkMediaPlayer;
-    final private FijkEngine mEngine;
-    // non-local field prevent GC
-    final private EventChannel mEventChannel;
-
-    // non-local field prevent GC
-    final private MethodChannel mMethodChannel;
-
-    final private QueuingEventSink mEventSink = new QueuingEventSink();
-    final private HostOption mHostOptions = new HostOption();
-
-    private int mState;
-    private int mRotate = -1;
-    private int mWidth = 0;
-    private int mHeight = 0;
-    private TextureRegistry.SurfaceTextureEntry mSurfaceTextureEntry;
-    private SurfaceTexture mSurfaceTexture;
-    private Surface mSurface;
-    final private boolean mJustSurface;
-    private final Handler mPositionHandler = new Handler(Looper.getMainLooper());
-    private boolean mPositionPolling = false;
-    private final Runnable mPositionPoller = new Runnable() {
+    private final Runnable pollOutput = new Runnable() {
         @Override
         public void run() {
-            if (!mPositionPolling || mJustSurface) {
-                return;
-            }
-            emitPositionAndBuffer();
-            mPositionHandler.postDelayed(this, 500L);
+            if (player == null || (state != PREPARING && state != STARTED)) return;
+            updatePosition(player.getTime());
+            readOutput();
+            handler.postDelayed(this, videoStarted && audioStarted ? 500L : 200L);
         }
     };
 
-    FijkPlayer(@NonNull FijkEngine engine, boolean justSurface) {
-        mEngine = engine;
-        mPlayerId = atomicId.incrementAndGet();
-        mState = 0;
-        mJustSurface = justSurface;
-        if (justSurface) {
-            mIjkMediaPlayer = null;
-            mEventChannel = null;
-            mMethodChannel = null;
-        } else {
-            mIjkMediaPlayer = new IjkMediaPlayer();
-            mIjkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "enable-position-notify", 1);
-            mIjkMediaPlayer.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0);
-            installNativeListeners();
-
-            // IjkMediaPlayer.native_setLogLevel(IjkMediaPlayer.IJK_LOG_INFO);
-            mMethodChannel = new MethodChannel(mEngine.messenger(), "befovy.com/fijkplayer/" + mPlayerId);
-            mMethodChannel.setMethodCallHandler(this);
-
-            mEventChannel = new EventChannel(mEngine.messenger(), "befovy.com/fijkplayer/event/" + mPlayerId);
-            mEventChannel.setStreamHandler(new EventChannel.StreamHandler() {
-                @Override
-                public void onListen(Object o, EventChannel.EventSink eventSink) {
-                    mEventSink.setDelegate(eventSink);
-                }
-
-                @Override
-                public void onCancel(Object o) {
-                    mEventSink.setDelegate(null);
-                }
-            });
+    FijkPlayer(@NonNull FijkEngine engine, boolean surfaceOnly) {
+        this.engine = engine;
+        this.surfaceOnly = surfaceOnly;
+        if (surfaceOnly) {
+            libVlc = null;
+            methods = null;
+            events = null;
+            return;
         }
+        libVlc = new LibVLC(engine.context(), new ArrayList<>(Arrays.asList("--avcodec-threads=2", "--stats")));
+        methods = new MethodChannel(engine.messenger(), "befovy.com/fijkplayer/" + id);
+        methods.setMethodCallHandler(this);
+        events = new EventChannel(engine.messenger(), "befovy.com/fijkplayer/event/" + id);
+        events.setStreamHandler(new EventChannel.StreamHandler() {
+            @Override
+            public void onListen(Object arguments, EventChannel.EventSink sink) {
+                eventSink.setDelegate(sink);
+            }
+
+            @Override
+            public void onCancel(Object arguments) {
+                eventSink.setDelegate(null);
+            }
+        });
     }
 
     int getPlayerId() {
-        return mPlayerId;
-    }
-
-    void setup() {
-        if (mJustSurface)
-            return;
-        if (mHostOptions.getIntOption(HostOption.ENABLE_SNAPSHOT, 0) > 0) {
-            // The blbl/debugly AAR does not expose befovy's GLES snapshot API.
-            // Normal SurfaceTexture playback remains available.
-            Log.w("FIJKPLAYER", "snapshot is not supported by the blbl IJK build");
-        }
+        return id;
     }
 
     long setupSurface() {
-        setup();
-        if (mSurfaceTextureEntry == null) {
-            TextureRegistry.SurfaceTextureEntry surfaceTextureEntry = mEngine.createSurfaceEntry();
-            mSurfaceTextureEntry = surfaceTextureEntry;
-            if (surfaceTextureEntry != null) {
-                mSurfaceTexture = surfaceTextureEntry.surfaceTexture();
-                mSurface = new Surface(mSurfaceTexture);
-            }
-            if (!mJustSurface) {
-                mIjkMediaPlayer.setSurface(mSurface);
+        if (texture == null) {
+            texture = engine.createSurfaceEntry();
+            if (texture == null) return -1;
+        }
+        if (player != null) attachSurface(player);
+        return texture.id();
+    }
+
+    private void attachSurface(MediaPlayer activePlayer) {
+        IVLCVout output = activePlayer.getVLCVout();
+        if (output.areViewsAttached()) return;
+        // LibVLC needs a nonzero window before playback. A live TS stream can
+        // render without sending a video layout callback.
+        DisplayMetrics display = engine.context().getResources().getDisplayMetrics();
+        int windowWidth = Math.max(display.widthPixels, display.heightPixels);
+        int windowHeight = Math.min(display.widthPixels, display.heightPixels);
+        texture.surfaceTexture().setDefaultBufferSize(windowWidth, windowHeight);
+        output.setWindowSize(windowWidth, windowHeight);
+        output.setVideoSurface(texture.surfaceTexture());
+        output.attachViews((vout, width, height, visibleWidth, visibleHeight, sarNum, sarDen) -> {
+            if (player != activePlayer || width <= 0 || height <= 0) return;
+            updateVideoLayout(visibleWidth > 0 ? visibleWidth : width,
+                    visibleHeight > 0 ? visibleHeight : height, sarNum, sarDen);
+        });
+    }
+
+    private void updateVideoLayout(int width, int height, int sarNum, int sarDen) {
+        if (width <= 0 || height <= 0) return;
+        int displayWidth = sarNum > 0 && sarDen > 0
+                ? (int) Math.round(width * (double) sarNum / sarDen) : width;
+        if (displayWidth == videoWidth && height == videoHeight) return;
+        videoWidth = displayWidth;
+        videoHeight = height;
+        player.getVLCVout().setWindowSize(displayWidth, height);
+        Map<String, Object> event = event("size_changed");
+        event.put("width", displayWidth);
+        event.put("height", height);
+        eventSink.success(event);
+    }
+
+    private void updateVideoTrack() {
+        if (videoWidth != 0) return;
+        IMedia.VideoTrack track = player.getCurrentVideoTrack();
+        if (track == null || track.width <= 0 || track.height <= 0) {
+            for (int index = 0; index < media.getTrackCount(); index++) {
+                IMedia.Track candidate = media.getTrack(index);
+                if (candidate instanceof IMedia.VideoTrack) {
+                    IMedia.VideoTrack videoTrack = (IMedia.VideoTrack) candidate;
+                    if (videoTrack.width > 0 && videoTrack.height > 0) {
+                        track = videoTrack;
+                        break;
+                    }
+                }
             }
         }
-        if (mSurfaceTextureEntry != null)
-            return mSurfaceTextureEntry.id();
-        else {
-            Log.e("FIJKPLAYER", "setup surface, null SurfaceTextureEntry");
-            return 0;
+        if (track == null || track.width <= 0 || track.height <= 0) return;
+        int orientation = track.orientation;
+        // A quarter turn swaps axes and pixel aspect ratio.
+        if (orientation >= IMedia.VideoTrack.Orientation.LeftTop
+                && orientation <= IMedia.VideoTrack.Orientation.RightBottom) {
+            updateVideoLayout(track.height, track.width, track.sarDen, track.sarNum);
+        } else {
+            updateVideoLayout(track.width, track.height, track.sarNum, track.sarDen);
         }
     }
 
     void release() {
-        if (!mJustSurface) {
-            stopPositionPolling();
-            handleEvent(PLAYBACK_STATE_CHANGED, end, mState, null);
-            mIjkMediaPlayer.release();
+        closeSource();
+        if (!surfaceOnly) {
+            changeState(END);
+            libVlc.release();
+            methods.setMethodCallHandler(null);
+            events.setStreamHandler(null);
+            eventSink.setDelegate(null);
         }
-        if (mSurfaceTextureEntry != null) {
-            mSurfaceTextureEntry.release();
-            mSurfaceTextureEntry = null;
+        if (texture != null) {
+            texture.release();
+            texture = null;
         }
-        if (mSurfaceTexture != null) {
-            mSurfaceTexture.release();
-            mSurfaceTexture = null;
+    }
+
+    private void closeSource() {
+        handler.removeCallbacks(pollOutput);
+        MediaPlayer previous = player;
+        player = null;
+        if (previous != null) {
+            // Retire the instance before stopping it, so queued events cannot reach the next source.
+            previous.setEventListener(null);
+            previous.stop();
+            previous.getVLCVout().detachViews();
+            previous.release();
         }
-        if (mSurface != null) {
-            mSurface.release();
-            mSurface = null;
+        if (media != null) {
+            media.release();
+            media = null;
         }
-        if (!mJustSurface) {
-            mMethodChannel.setMethodCallHandler(null);
-            mEventChannel.setStreamHandler(null);
+        if (asset != null) {
+            try {
+                asset.close();
+            } catch (IOException ignored) {
+                // LibVLC is already finished with the descriptor.
+            }
+            asset = null;
         }
+        duration = position = -1;
+        videoWidth = videoHeight = 0;
+        bufferingPercent = -1;
+        buffering = playRequested = pauseOnVideo = videoStarted = audioStarted = false;
+        previousStats = null;
+    }
+
+    private Map<String, Object> event(String name) {
+        Map<String, Object> event = new HashMap<>();
+        event.put("event", name);
+        event.put("sourceId", sourceId);
+        return event;
     }
 
     private boolean isPlayable(int state) {
-        return state == started || state == paused || state == completed || state == prepared;
+        return state == PREPARED || state == STARTED || state == PAUSED || state == COMPLETED;
     }
 
-    private void onStateChanged(int newState, int oldState) {
-        if (newState == started && oldState != started) {
-            mEngine.onPlayingChange(1);
-
-            if (mHostOptions.getIntOption(HostOption.REQUEST_AUDIOFOCUS, 0) == 1) {
-                mEngine.audioFocus(true);
+    private void changeState(int next) {
+        int previous = state;
+        if (next == previous) return;
+        state = next;
+        if (next == STARTED || previous == STARTED) {
+            boolean playing = next == STARTED;
+            engine.onPlayingChange(playing ? 1 : -1);
+            if (hostOptions.getIntOption(playing ? HostOption.REQUEST_AUDIOFOCUS : HostOption.RELEASE_AUDIOFOCUS, 0) == 1) {
+                engine.audioFocus(playing);
             }
-
-            if (mHostOptions.getIntOption(HostOption.REQUEST_SCREENON, 0) == 1) {
-                mEngine.setScreenOn(true);
-            }
-        } else if (newState != started && oldState == started) {
-            mEngine.onPlayingChange(-1);
-
-            if (mHostOptions.getIntOption(HostOption.RELEASE_AUDIOFOCUS, 0) == 1) {
-                mEngine.audioFocus(false);
-            }
-
-            if (mHostOptions.getIntOption(HostOption.REQUEST_SCREENON, 0) == 1) {
-                mEngine.setScreenOn(false);
-            }
+            if (hostOptions.getIntOption(HostOption.REQUEST_SCREENON, 0) == 1) engine.setScreenOn(playing);
         }
-
-        if (isPlayable(newState) && !isPlayable(oldState)) {
-            mEngine.onPlayableChange(1);
-        } else if (!isPlayable(newState) && isPlayable(oldState)) {
-            mEngine.onPlayableChange(-1);
-        }
+        if (isPlayable(next) != isPlayable(previous)) engine.onPlayableChange(isPlayable(next) ? 1 : -1);
+        Map<String, Object> event = event("state_change");
+        event.put("new", next);
+        event.put("old", previous);
+        eventSink.success(event);
     }
 
-    private void handleEvent(int what, int arg1, int arg2, Object extra) {
-        Map<String, Object> event = new HashMap<>();
+    private void updateDuration(long length) {
+        long available = Math.max(0, length);
+        if (duration == available) return;
+        duration = available;
+        Map<String, Object> event = event("prepared");
+        event.put("duration", duration);
+        eventSink.success(event);
+    }
 
-        switch (what) {
-            case PREPARED:
-                event.put("event", "prepared");
-                long duration = mIjkMediaPlayer.getDuration();
-                event.put("duration", duration);
-                mEventSink.success(event);
-                break;
-            case PLAYBACK_STATE_CHANGED:
-                mState = arg1;
-                event.put("event", "state_change");
-                event.put("new", arg1);
-                event.put("old", arg2);
-                onStateChanged(arg1, arg2);
-                mEventSink.success(event);
-                break;
-            case VIDEO_RENDERING_START:
-            case AUDIO_RENDERING_START:
-                event.put("event", "rendering_start");
-                event.put("type", what == VIDEO_RENDERING_START ? "video" : "audio");
-                mEventSink.success(event);
-                break;
-            case BUFFERING_START:
-            case BUFFERING_END:
-                event.put("event", "freeze");
-                event.put("value", what == BUFFERING_START);
-                mEventSink.success(event);
-                break;
+    private void updatePosition(long time) {
+        if (time < 0 || time == position) return;
+        position = time;
+        Map<String, Object> event = event("pos");
+        event.put("pos", time);
+        eventSink.success(event);
+    }
 
-            // buffer / cache position
-            case BUFFERING_UPDATE:
-                event.put("event", "buffering");
-                event.put("head", arg1);
-                event.put("percent", arg2);
-                mEventSink.success(event);
+    private void updateBuffering(int percent) {
+        if (percent == bufferingPercent) return;
+        bufferingPercent = percent;
+        boolean freezing = percent < 100;
+        if (freezing != buffering) {
+            buffering = freezing;
+            Map<String, Object> event = event("freeze");
+            event.put("value", buffering);
+            eventSink.success(event);
+        }
+        Map<String, Object> event = event("buffering");
+        event.put("percent", percent);
+        eventSink.success(event);
+    }
+
+    private void renderingStarted(String type) {
+        Map<String, Object> event = event("rendering_start");
+        event.put("type", type);
+        eventSink.success(event);
+    }
+
+    private IMedia.Stats readOutput() {
+        IMedia.Stats stats = media.getStats();
+        if (stats == null) return null;
+        if (!audioStarted && stats.playedAbuffers > 0) {
+            audioStarted = true;
+            renderingStarted("audio");
+        }
+        if (stats.displayedPictures > 0 && videoWidth == 0) updateVideoTrack();
+        if (!videoStarted && stats.displayedPictures > 0) {
+            videoStarted = true;
+            renderingStarted("video");
+            if (pauseOnVideo) {
+                pauseOnVideo = false;
+                pause();
+            }
+        }
+        return stats;
+    }
+
+    private Map<String, Object> metrics() {
+        Map<String, Object> metrics = new HashMap<>();
+        IMedia.Stats stats = media == null ? null : media.getStats();
+        long now = SystemClock.elapsedRealtime();
+        if (stats == null) {
+            previousStats = null;
+            return metrics;
+        }
+        metrics.put("videoDecodedFrames", stats.decodedVideo);
+        metrics.put("videoDisplayedFrames", stats.displayedPictures);
+        metrics.put("videoLostFrames", stats.lostPictures);
+        metrics.put("audioPlayedBuffers", stats.playedAbuffers);
+        metrics.put("audioLostBuffers", stats.lostAbuffers);
+        if (previousStats != null && now > previousStatsAt) {
+            int decoded = stats.decodedVideo - previousStats.decodedVideo;
+            int displayed = stats.displayedPictures - previousStats.displayedPictures;
+            int lost = stats.lostPictures - previousStats.lostPictures;
+            double intervalSeconds = (now - previousStatsAt) / 1000.0;
+            if (decoded >= 0) metrics.put("videoDecodeFps", decoded / intervalSeconds);
+            if (displayed >= 0) metrics.put("videoOutputFps", displayed / intervalSeconds);
+            if (displayed >= 0 && lost >= 0 && displayed + lost > 0) {
+                metrics.put("dropFrameRate", (double) lost / (displayed + lost));
+            }
+        }
+        previousStats = stats;
+        previousStatsAt = now;
+        return metrics;
+    }
+
+    private void onPlayerEvent(MediaPlayer source, MediaPlayer.Event event) {
+        if (player != source || state == STOPPED || state == COMPLETED || state == ERROR) return;
+        switch (event.type) {
+            case MediaPlayer.Event.Buffering:
+                updateBuffering(Math.max(0, Math.min(100, (int) event.getBuffering())));
                 break;
-            case CURRENT_POSITION_UPDATE:
-                event.put("event", "pos");
-                event.put("pos", arg1);
-                mEventSink.success(event);
-                break;
-            case VIDEO_ROTATION_CHANGED:
-                event.put("event", "rotate");
-                event.put("degree", arg1);
-                mRotate = arg1;
-                mEventSink.success(event);
-                if (mWidth > 0 && mHeight > 0) {
-                    handleEvent(VIDEO_SIZE_CHANGED, mWidth, mHeight, null);
+            case MediaPlayer.Event.Playing:
+                source.setVolume(pauseOnVideo ? 0 : volume);
+                if (speed != 1.0f) source.setRate(speed);
+                updateDuration(source.getLength());
+                if (state == PREPARING) changeState(PREPARED);
+                if (playRequested || pauseOnVideo) {
+                    changeState(STARTED);
+                    handler.removeCallbacks(pollOutput);
+                    handler.post(pollOutput);
+                } else {
+                    source.pause();
                 }
                 break;
-            case VIDEO_SIZE_CHANGED:
-                event.put("event", "size_changed");
-                if (mRotate == 0 || mRotate == 180) {
-                    event.put("width", arg1);
-                    event.put("height", arg2);
-                    mEventSink.success(event);
-                } else if (mRotate == 90 || mRotate == 270) {
-                    event.put("width", arg2);
-                    event.put("height", arg1);
-                    mEventSink.success(event);
-                }
-                // default mRotate is -1 which means unknown
-                // do not send event if mRotate is unknown
-                mWidth = arg1;
-                mHeight = arg2;
+            case MediaPlayer.Event.Paused:
+                handler.removeCallbacks(pollOutput);
+                updateBuffering(100);
+                updateDuration(source.getLength());
+                if (state == PREPARING) changeState(PREPARED);
+                changeState(PAUSED);
                 break;
-            case SEEK_COMPLETE:
-                event.put("event", "seek_complete");
-                event.put("pos", arg1);
-                event.put("err", arg2);
-                mEventSink.success(event);
+            case MediaPlayer.Event.TimeChanged:
+                updatePosition(event.getTimeChanged());
                 break;
-            case ERROR:
-                mEventSink.error(String.valueOf(arg1), extra.toString(), arg2);
+            case MediaPlayer.Event.LengthChanged:
+                if (state != INITIALIZED && state != PREPARING) updateDuration(event.getLengthChanged());
+                break;
+            case MediaPlayer.Event.Vout:
+                if (event.getVoutCount() > 0) updateVideoTrack();
+                break;
+            case MediaPlayer.Event.EndReached:
+                handler.removeCallbacks(pollOutput);
+                updateBuffering(100);
+                changeState(COMPLETED);
+                break;
+            case MediaPlayer.Event.Stopped:
+                handler.removeCallbacks(pollOutput);
+                updateBuffering(100);
+                changeState(STOPPED);
+                break;
+            case MediaPlayer.Event.EncounteredError:
+                handler.removeCallbacks(pollOutput);
+                updateBuffering(100);
+                Map<String, Object> failure = event("error");
+                failure.put("code", "libvlc_playback_error");
+                failure.put("message", "LibVLC could not play the media");
+                eventSink.success(failure);
+                changeState(ERROR);
                 break;
             default:
-                // Log.d("FLUTTER", "jonEvent:" + what);
                 break;
         }
     }
 
-    private void installNativeListeners() {
-        mIjkMediaPlayer.setOnPreparedListener(new IMediaPlayer.OnPreparedListener() {
-            @Override
-            public void onPrepared(IMediaPlayer mp) {
-                handleEvent(PREPARED, 0, 0, null);
-                handleEvent(PLAYBACK_STATE_CHANGED, prepared, mState, null);
-            }
-        });
-        mIjkMediaPlayer.setOnCompletionListener(new IMediaPlayer.OnCompletionListener() {
-            @Override
-            public void onCompletion(IMediaPlayer mp) {
-                stopPositionPolling();
-                handleEvent(PLAYBACK_STATE_CHANGED, completed, mState, null);
-            }
-        });
-        mIjkMediaPlayer.setOnBufferingUpdateListener(new IMediaPlayer.OnBufferingUpdateListener() {
-            @Override
-            public void onBufferingUpdate(IMediaPlayer mp, int percent) {
-                handleEvent(BUFFERING_UPDATE, bufferHead(), percent, null);
-            }
-        });
-        mIjkMediaPlayer.setOnSeekCompleteListener(new IMediaPlayer.OnSeekCompleteListener() {
-            @Override
-            public void onSeekComplete(IMediaPlayer mp) {
-                handleEvent(SEEK_COMPLETE, safePosition(), 0, null);
-            }
-        });
-        mIjkMediaPlayer.setOnVideoSizeChangedListener(new IMediaPlayer.OnVideoSizeChangedListener() {
-            @Override
-            public void onVideoSizeChanged(IMediaPlayer mp, int width, int height, int sarNum, int sarDen) {
-                handleEvent(VIDEO_SIZE_CHANGED, width, height, null);
-            }
-        });
-        mIjkMediaPlayer.setOnErrorListener(new IMediaPlayer.OnErrorListener() {
-            @Override
-            public boolean onError(IMediaPlayer mp, int what, int extra) {
-                stopPositionPolling();
-                handleEvent(PLAYBACK_STATE_CHANGED, error, mState, null);
-                mEventSink.error(String.valueOf(what), "IjkMediaPlayer error extra=" + extra, extra);
-                return true;
-            }
-        });
-        mIjkMediaPlayer.setOnInfoListener(new IMediaPlayer.OnInfoListener() {
-            @Override
-            public boolean onInfo(IMediaPlayer mp, int what, int extra) {
-                switch (what) {
-                    case IMediaPlayer.MEDIA_INFO_BUFFERING_START:
-                        handleEvent(BUFFERING_START, 0, 0, null);
-                        break;
-                    case IMediaPlayer.MEDIA_INFO_BUFFERING_END:
-                        handleEvent(BUFFERING_END, 0, 0, null);
-                        break;
-                    case IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START:
-                        if (mState != started) {
-                            handleEvent(PLAYBACK_STATE_CHANGED, started, mState, null);
-                        }
-                        handleEvent(VIDEO_RENDERING_START, 0, 0, null);
-                        break;
-                    case IMediaPlayer.MEDIA_INFO_AUDIO_RENDERING_START:
-                        handleEvent(AUDIO_RENDERING_START, 0, 0, null);
-                        break;
-                    case IMediaPlayer.MEDIA_INFO_VIDEO_ROTATION_CHANGED:
-                        handleEvent(VIDEO_ROTATION_CHANGED, extra, 0, null);
-                        break;
-                    default:
-                        break;
-                }
-                return false;
-            }
-        });
-    }
-
-    private int safePosition() {
-        if (mJustSurface) return 0;
-        try {
-            long position = mIjkMediaPlayer.getCurrentPosition();
-            return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, position));
-        } catch (RuntimeException ignored) {
-            return 0;
+    private void configureOption(int category, String key, Object value) {
+        if (category == 0) {
+            if (value instanceof Integer) hostOptions.addIntOption(key, (Integer) value);
+            if (value instanceof String) hostOptions.addStrOption(key, (String) value);
+        } else if (value != null) {
+            mediaOptions.put(key, value);
         }
     }
-
-    private int bufferHead() {
-        if (mJustSurface) return 0;
-        try {
-            long position = Math.max(0L, mIjkMediaPlayer.getCurrentPosition());
-            long video = Math.max(0L, mIjkMediaPlayer.getVideoCachedDuration());
-            long audio = Math.max(0L, mIjkMediaPlayer.getAudioCachedDuration());
-            long head = position + Math.max(video, audio);
-            return (int) Math.min(Integer.MAX_VALUE, head);
-        } catch (RuntimeException ignored) {
-            return safePosition();
-        }
-    }
-
-    private void emitPositionAndBuffer() {
-        handleEvent(CURRENT_POSITION_UPDATE, safePosition(), 0, null);
-        handleEvent(BUFFERING_UPDATE, bufferHead(), 0, null);
-    }
-
-    private void startPositionPolling() {
-        if (mJustSurface) return;
-        mPositionPolling = true;
-        mPositionHandler.removeCallbacks(mPositionPoller);
-        mPositionHandler.post(mPositionPoller);
-    }
-
-    private void stopPositionPolling() {
-        mPositionPolling = false;
-        mPositionHandler.removeCallbacks(mPositionPoller);
-    }
-
 
     private void applyOptions(Object options) {
-        if (options instanceof Map) {
-            Map optionsMap = (Map) options;
-            for (Object o : optionsMap.keySet()) {
-                Object option = optionsMap.get(o);
-                if (o instanceof Integer && option instanceof Map) {
-                    int cat = (Integer) o;
-                    Map optionMap = (Map) option;
-                    for (Object key : optionMap.keySet()) {
-                        Object value = optionMap.get(key);
-                        if (key instanceof String && cat != 0) {
-                            String name = (String) key;
-                            if (value instanceof Integer) {
-                                mIjkMediaPlayer.setOption(cat, name, (Integer) value);
-                            } else if (value instanceof String) {
-                                mIjkMediaPlayer.setOption(cat, name, (String) value);
-                            }
-                        } else if (key instanceof String) {
-                            // cat == 0, hostCategory
-                            String name = (String) key;
-                            if (value instanceof Integer) {
-                                mHostOptions.addIntOption(name, (Integer) value);
-                            } else if (value instanceof String) {
-                                mHostOptions.addStrOption(name, (String) value);
-                            }
-                        }
-                    }
+        if (!(options instanceof Map)) return;
+        Map<?, ?> categories = (Map<?, ?>) options;
+        for (Map.Entry<?, ?> category : categories.entrySet()) {
+            if (!(category.getKey() instanceof Integer) || !(category.getValue() instanceof Map)) continue;
+            for (Map.Entry<?, ?> option : ((Map<?, ?>) category.getValue()).entrySet()) {
+                if (option.getKey() instanceof String) {
+                    configureOption((Integer) category.getKey(), (String) option.getKey(), option.getValue());
                 }
             }
         }
+    }
+
+    private boolean enabled(String name) {
+        return Integer.valueOf(1).equals(mediaOptions.get(name));
+    }
+
+    private void addMediaOption(String name) {
+        Object value = mediaOptions.get(name);
+        if (value != null && !"".equals(value)) media.addOption(":" + name + "=" + value);
+    }
+
+    private void setDataSource(String url, Integer nextSourceId) throws IOException {
+        closeSource();
+        if (nextSourceId != null) sourceId = nextSourceId;
+        Uri uri = Uri.parse(url);
+        Context context = engine.context();
+        String scheme = uri.getScheme();
+        if ("asset".equals(scheme)) {
+            String path = uri.getPath();
+            if (path == null || path.length() < 2) throw new IOException("Missing asset path");
+            String key = engine.lookupKeyForAsset(path.substring(1), uri.getHost());
+            asset = context.getAssets().openFd(key);
+            media = new Media(libVlc, asset);
+        } else if ("content".equals(scheme)) {
+            asset = context.getContentResolver().openAssetFileDescriptor(uri, "r");
+            if (asset == null) throw new IOException("Unable to open content source");
+            media = new Media(libVlc, asset);
+        } else if (scheme == null || "file".equals(scheme)) {
+            media = new Media(libVlc, scheme == null ? url : uri.getPath());
+        } else {
+            media = new Media(libVlc, uri);
+        }
+        MediaPlayer source = new MediaPlayer(libVlc);
+        player = source;
+        source.setEventListener(event -> onPlayerEvent(source, event));
+        changeState(INITIALIZED);
+    }
+
+    private void prepare() {
+        if (setupSurface() < 0) throw new IllegalStateException("Unable to create video surface");
+        playRequested = enabled("start-on-prepared");
+        pauseOnVideo = !playRequested && enabled("cover-after-prepared");
+        media.setHWDecoderEnabled(false, false);
+        addMediaOption("network-caching");
+        addMediaOption("http-referrer");
+        addMediaOption("http-user-agent");
+        if (!playRequested && !pauseOnVideo) media.addOption(":start-paused");
+        if (repeatCount != 1) media.addOption(":input-repeat=" + (repeatCount == 0 ? -1 : repeatCount - 1));
+        player.setMedia(media);
+        player.setVolume(pauseOnVideo ? 0 : volume);
+        changeState(PREPARING);
+        updateBuffering(0);
+        player.play();
+    }
+
+    private void pause() {
+        playRequested = false;
+        if (player != null && player.isPlaying()) player.pause();
     }
 
     @Override
     public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
-        //noinspection IfCanBeSwitch
-        if (call.method.equals("setupSurface")) {
-            long viewId = setupSurface();
-            result.success(viewId);
-        } else if (call.method.equals("setOption")) {
-            Integer category = call.argument("cat");
-            final String key = call.argument("key");
-            if (call.hasArgument("long")) {
-                final Integer value = call.argument("long");
-                if (category != null && category != 0) {
-                    mIjkMediaPlayer.setOption(category, key, value != null ? value.longValue() : 0);
-                } else if (category != null) {
-                    // cat == 0, hostCategory
-                    mHostOptions.addIntOption(key, value);
-                }
-            } else if (call.hasArgument("str")) {
-                final String value = call.argument("str");
-                if (category != null && category != 0) {
-                    mIjkMediaPlayer.setOption(category, key, value);
-                } else if (category != null) {
-                    // cat == 0, hostCategory
-                    mHostOptions.addStrOption(key, value);
-                }
-            } else {
-                Log.w("FIJKPLAYER", "error arguments for setOptions");
+        switch (call.method) {
+            case "setupSurface":
+                result.success(setupSurface());
+                return;
+            case "setOption": {
+                Integer category = call.argument("cat");
+                configureOption(category != null ? category : 0, call.argument("key"),
+                        call.hasArgument("long") ? call.argument("long") : call.argument("str"));
+                break;
             }
-            result.success(null);
-        } else if (call.method.equals("applyOptions")) {
-            applyOptions(call.arguments);
-            result.success(null);
-        } else if (call.method.equals("setDataSource")) {
-            String url = call.argument("url");
-            Uri uri = Uri.parse(url);
-            boolean openAsset = false;
-            if ("asset".equals(uri.getScheme())) {
-                openAsset = true;
-                String host = uri.getHost();
-                String path = uri.getPath() != null ? uri.getPath().substring(1) : "";
-                String asset = mEngine.lookupKeyForAsset(path, host);
-                if (!TextUtils.isEmpty(asset)) {
-                    uri = Uri.parse(asset);
+            case "applyOptions":
+                applyOptions(call.arguments);
+                break;
+            case "setDataSource":
+                try {
+                    setDataSource(call.argument("url"), call.argument("sourceId"));
+                } catch (IOException | RuntimeException exception) {
+                    closeSource();
+                    changeState(ERROR);
+                    result.error("libvlc_source_error", "Unable to open the media source", null);
+                    return;
                 }
+                break;
+            case "prepareAsync":
+                if (state != INITIALIZED || player == null) {
+                    result.error("invalid_state", "prepareAsync requires an initialized source", state);
+                    return;
+                }
+                prepare();
+                break;
+            case "start":
+                if (player != null) {
+                    playRequested = true;
+                    pauseOnVideo = false;
+                    if (state == COMPLETED) changeState(PREPARED);
+                    player.setVolume(volume);
+                    player.play();
+                }
+                break;
+            case "pause":
+                pause();
+                break;
+            case "stop":
+                if (player != null) {
+                    changeState(STOPPED);
+                    handler.removeCallbacks(pollOutput);
+                    updateBuffering(100);
+                    player.stop();
+                }
+                break;
+            case "reset":
+                closeSource();
+                mediaOptions.clear();
+                changeState(IDLE);
+                break;
+            case "getVideoMetrics":
+                result.success(metrics());
+                return;
+            case "getCurrentPosition":
+                result.success(Math.max(0L, position));
+                return;
+            case "setVolume": {
+                Double fraction = call.argument("volume");
+                volume = fraction == null ? 100 : (int) Math.round(fraction * 100);
+                if (player != null) player.setVolume(volume);
+                break;
             }
-            try {
-                Context context = mEngine.context();
-                if (openAsset && context != null) {
-                    AssetManager assetManager = context.getAssets();
-                    InputStream is = assetManager.open(uri.getPath() != null ? uri.getPath() : "", AssetManager.ACCESS_RANDOM);
-                    mIjkMediaPlayer.setDataSource(new RawMediaDataSource(is));
-                } else if (context != null){
-                    if (TextUtils.isEmpty(uri.getScheme()) || "file".equals(uri.getScheme())) {
-                        String path = uri.getPath() != null ? uri.getPath() : "";
-                        IMediaDataSource dataSource = new FileMediaDataSource(new File(path));
-                        mIjkMediaPlayer.setDataSource(dataSource);
-                    } else {
-                        mIjkMediaPlayer.setDataSource(mEngine.context(), uri);
-                    }
-                } else {
-                    Log.e("FIJKPLAYER", "context null, can't setDataSource");
+            case "seekTo": {
+                Number time = call.argument("msec");
+                if (player != null && player.isSeekable() && time != null) {
+                    player.setTime(time.longValue());
                 }
-                handleEvent(PLAYBACK_STATE_CHANGED, initialized, -1, null);
-                if (context == null) {
-                    handleEvent(PLAYBACK_STATE_CHANGED, error, -1, null);
-                }
-                result.success(null);
-            } catch (FileNotFoundException e) {
-                result.error("-875574348", "Local File not found:" + e.getMessage(), null);
-            } catch (IOException e) {
-                result.error("-1162824012", "Local IOException:" + e.getMessage(), null);
+                eventSink.success(event("seek_complete"));
+                break;
             }
-        } else if (call.method.equals("prepareAsync")) {
-            setup();
-            mIjkMediaPlayer.prepareAsync();
-            handleEvent(PLAYBACK_STATE_CHANGED, asyncPreparing, -1, null);
-            startPositionPolling();
-            result.success(null);
-        } else if (call.method.equals("start")) {
-            mIjkMediaPlayer.start();
-            handleEvent(PLAYBACK_STATE_CHANGED, started, mState, null);
-            result.success(null);
-        } else if (call.method.equals("pause")) {
-            mIjkMediaPlayer.pause();
-            handleEvent(PLAYBACK_STATE_CHANGED, paused, mState, null);
-            result.success(null);
-        } else if (call.method.equals("stop")) {
-            mIjkMediaPlayer.stop();
-            stopPositionPolling();
-            handleEvent(PLAYBACK_STATE_CHANGED, stopped, -1, null);
-            result.success(null);
-        } else if (call.method.equals("reset")) {
-            mIjkMediaPlayer.reset();
-            stopPositionPolling();
-            handleEvent(PLAYBACK_STATE_CHANGED, idle, -1, null);
-            result.success(null);
-        } else if (call.method.equals("getCurrentPosition")) {
-            long pos = mIjkMediaPlayer.getCurrentPosition();
-            result.success(pos);
-        } else if (call.method.equals("setVolume")) {
-            final Double volume = call.argument("volume");
-            float vol = volume != null ? volume.floatValue() : 1.0f;
-            mIjkMediaPlayer.setVolume(vol, vol);
-            result.success(null);
-        } else if (call.method.equals("seekTo")) {
-            final Integer msec = call.argument("msec");
-            if (mState == completed)
-                handleEvent(PLAYBACK_STATE_CHANGED, paused, -1, null);
-            mIjkMediaPlayer.seekTo(msec != null ? msec.longValue() : 0);
-            result.success(null);
-        } else if (call.method.equals("setLoop")) {
-            final Integer loopCount = call.argument("loop");
-            final int count = loopCount != null ? loopCount : 1;
-            mIjkMediaPlayer.setLooping(count == 0 || count > 1);
-            result.success(null);
-        } else if (call.method.equals("setSpeed")) {
-            final Double speed = call.argument("speed");
-            mIjkMediaPlayer.setSpeed(speed != null ? speed.floatValue() : 1.0f);
-            result.success(null);
-        } else if (call.method.equals("snapshot")) {
-            mMethodChannel.invokeMethod("_onSnapshot", "not support");
-            result.success(null);
-        } else {
-            result.notImplemented();
+            case "setLoop": {
+                Integer count = call.argument("loop");
+                repeatCount = count != null ? count : 1;
+                break;
+            }
+            case "setSpeed": {
+                Double value = call.argument("speed");
+                speed = value != null ? value.floatValue() : 1.0f;
+                if (player != null) player.setRate(speed);
+                break;
+            }
+            case "snapshot":
+                methods.invokeMethod("_onSnapshot", "not supported");
+                break;
+            default:
+                result.notImplemented();
+                return;
         }
+        result.success(null);
     }
 }

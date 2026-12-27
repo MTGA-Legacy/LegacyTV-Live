@@ -202,9 +202,21 @@ class _FijkViewState extends State<FijkView> {
     paramNotifier.value = paramNotifier.value + 1;
   }
 
+  bool _settingUpTexture = false;
+
   void _setupTexture() async {
-    final int? vid = await widget.player.setupSurface();
-    if (vid == null) {
+    if (_settingUpTexture) return;
+    _settingUpTexture = true;
+    final int vid;
+    try {
+      vid = await widget.player.setupSurface() ?? -1;
+    } catch (error) {
+      FijkLog.e("setupSurface failed: ${error.runtimeType}");
+      return;
+    } finally {
+      _settingUpTexture = false;
+    }
+    if (vid < 0) {
       FijkLog.e("failed to set surface");
       return;
     }
@@ -497,8 +509,8 @@ class __InnerFijkViewState extends State<_InnerFijkView> {
   }
 
   Widget buildTexture() {
-    Widget tex = _textureId > 0 ? Texture(textureId: _textureId) : Container();
-    if (_degree != 0 && _textureId > 0) {
+    Widget tex = _textureId >= 0 ? Texture(textureId: _textureId) : Container();
+    if (_degree != 0 && _textureId >= 0) {
       return RotatedBox(
         quarterTurns: _degree ~/ 90,
         child: tex,

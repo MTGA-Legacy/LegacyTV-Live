@@ -5,8 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！**如果是某个频道看不了 / 源失效，请改去 [Discussions 的「源失效反馈」分类](https://github.com/MTGA-Legacy/LegacyTV/discussions)**，
-        那边有统一的反馈格式，处理更快。这里只收软件本身的 Bug。
+        感谢反馈！频道播放问题也请附上频道、地区和错误日志。
   - type: dropdown
     id: device-type
     attributes:
@@ -29,7 +28,7 @@ body:
     id: app-version
     attributes:
       label: App 版本
-      description: 设置页可以看到，例如 v6.0.0
+      description: 可在安装包或局域网调试接口中确认，例如 v7.0.0
     validations:
       required: true
   - type: dropdown

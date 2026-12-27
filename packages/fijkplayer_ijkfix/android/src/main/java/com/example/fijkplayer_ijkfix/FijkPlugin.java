@@ -56,7 +56,6 @@ import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
 import io.flutter.plugin.common.MethodChannel.Result;
 import io.flutter.plugin.common.PluginRegistry.Registrar;
 import io.flutter.view.TextureRegistry;
-import tv.danmaku.ijk.media.player.IjkMediaPlayer;
 
 /**
  * FijkPlugin
@@ -281,10 +280,15 @@ public class FijkPlugin implements MethodCallHandler, FlutterPlugin, ActivityAwa
                 result.success(null);
                 break;
             case "createPlayer": {
-                FijkPlayer fijkPlayer = new FijkPlayer(this, false);
-                int playerId = fijkPlayer.getPlayerId();
-                fijkPlayers.append(playerId, fijkPlayer);
-                result.success(playerId);
+                try {
+                    FijkPlayer fijkPlayer = new FijkPlayer(this, false);
+                    int playerId = fijkPlayer.getPlayerId();
+                    fijkPlayers.append(playerId, fijkPlayer);
+                    result.success(playerId);
+                } catch (RuntimeException | LinkageError exception) {
+                    Log.e("FIJKPLAYER", "Unable to initialize LibVLC", exception);
+                    result.error("libvlc_init_error", "Unable to initialize LibVLC", null);
+                }
                 break;
             }
             case "releasePlayer": {
@@ -301,17 +305,7 @@ public class FijkPlugin implements MethodCallHandler, FlutterPlugin, ActivityAwa
                 break;
             }
             case "logLevel": {
-                int level = 500;
-                final Integer l = call.argument("level");
-                if (l != null)
-                    level = l;
-                level = level / 100;
-                level = Math.max(level, 0);
-                level = Math.min(level, 8);
-                IjkMediaPlayer.loadLibrariesOnce(null);
-                // blbl/debugly's IJK AAR exposes the native log-level entry
-                // point instead of befovy's Java setLogLevel wrapper.
-                IjkMediaPlayer.native_setLogLevel(level);
+                // The existing channel also controls Dart logging. LibVLC sets native verbosity at creation.
                 result.success(null);
                 break;
             }
