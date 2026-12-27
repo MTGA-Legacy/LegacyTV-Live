@@ -28,6 +28,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
 
 import androidx.annotation.NonNull;
 
@@ -150,6 +151,13 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
     private void attachSurface(MediaPlayer activePlayer) {
         IVLCVout output = activePlayer.getVLCVout();
         if (output.areViewsAttached()) return;
+        // LibVLC needs a nonzero window before playback. A live TS stream can
+        // render without sending a video layout callback.
+        DisplayMetrics display = engine.context().getResources().getDisplayMetrics();
+        int width = Math.max(display.widthPixels, display.heightPixels);
+        int height = Math.min(display.widthPixels, display.heightPixels);
+        texture.surfaceTexture().setDefaultBufferSize(width, height);
+        output.setWindowSize(width, height);
         output.setVideoSurface(texture.surfaceTexture());
         output.attachViews((vout, width, height, visibleWidth, visibleHeight, sarNum, sarDen) -> {
             if (player != activePlayer || width <= 0 || height <= 0) return;

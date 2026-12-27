@@ -17,6 +17,8 @@ class LocalHlsProxy {
   static const _mediaConnectTimeout = Duration(seconds: 4);
   static const _mediaHeadersTimeout = Duration(seconds: 6);
   static const _mediaBodyTimeout = Duration(seconds: 12);
+  static const _blockSize = 256 * 1024;
+  static const _maxBlockSegmentSize = 16 * 1024 * 1024;
   final TvStore store;
   final HttpClient _client = HttpClient();
   final _logger = LoggerStore.create('HLS代理');
@@ -48,6 +50,8 @@ class LocalHlsProxy {
   int mediaCancelled = 0;
   int? lastMediaDurationMs;
   int mediaFailovers = 0;
+  int mediaBlockRecoveries = 0;
+  int mediaBlockSuccesses = 0;
   String? lastMediaHost;
   int? lastVariantWidth;
   int? lastVariantHeight;
@@ -66,6 +70,7 @@ class LocalHlsProxy {
   final _segmentRoutes = <Uri, _HlsSegmentRoute>{};
   final _pendingManifests = <String, Future<_HlsPlaylist>>{};
   final _preferredCandidates = <int, String>{};
+  final _blockHosts = <String>{};
   String? _playbackScope;
 
   Map<String, dynamic> get diagnostics => {
@@ -93,6 +98,8 @@ class LocalHlsProxy {
         'lastMediaErrorType': lastMediaErrorType,
         'mediaCancelled': mediaCancelled,
         'mediaFailovers': mediaFailovers,
+        'mediaBlockRecoveries': mediaBlockRecoveries,
+        'mediaBlockSuccesses': mediaBlockSuccesses,
         'lastMediaHost': lastMediaHost,
         'lastMediaDurationMs': lastMediaDurationMs,
         'lastVariantWidth': lastVariantWidth,
@@ -501,7 +508,91 @@ class LocalHlsProxy {
     }
   }
 
-  Future<_HlsSegmentResponse> _fetchSegment(Uri sourceUri, TvStream? stream, HttpRequest request) async {
+  Future<_HlsSegmentResponse> _fetchSegment(Uri uri, TvStream? stream, HttpRequest request) async {
+    final range = request.headers.value(HttpHeaders.rangeHeader);
+    final canUseBlocks = stream?.source == 'bkliveinfo' && uri.path.endsWith('.ts') &&
+        (range == null || range == 'bytes=0-') && request.headers.value(HttpHeaders.ifRangeHeader) == null;
+    final triedBlocks = canUseBlocks && _blockHosts.contains(uri.host);
+    if (triedBlocks) {
+      final blocked = await _fetchSegmentBlocks(uri, stream, request);
+      if (blocked != null) return blocked;
+    }
+    final normal = await _readSegment(uri, stream, request);
+    if (!canUseBlocks || triedBlocks || normal.complete || normal.stage != 'body' ||
+        normal.expected == null || normal.expected! <= _blockSize ||
+        normal.expected! > _maxBlockSegmentSize || _closing) return normal;
+    final repaired = await _fetchSegmentBlocks(uri, stream, request);
+    if (repaired == null) return normal;
+    _blockHosts.add(uri.host);
+    mediaBlockRecoveries++;
+    DiagnosticsStore.record('hls_segment_block_recovery', {
+      'host': uri.host,
+      'receivedBeforeDisconnect': normal.bytes,
+      'bytes': repaired.bytes,
+    });
+    return repaired;
+  }
+
+  Future<_HlsSegmentResponse?> _fetchSegmentBlocks(Uri uri, TvStream? stream, HttpRequest request) async {
+    final first = await _readSegment(uri, stream, request, rangeOverride: 'bytes=0-${_blockSize - 1}');
+    if (first.status == HttpStatus.ok && first.complete) return first;
+    final firstRange = _parseContentRange(first.headers);
+    if (!first.complete || firstRange == null || firstRange.start != 0 ||
+        firstRange.total > _maxBlockSegmentSize ||
+        firstRange.end != (firstRange.total < _blockSize ? firstRange.total : _blockSize) - 1) return null;
+
+    final total = firstRange.total;
+    final bytes = Uint8List(total)..setAll(0, first.body!);
+    final etag = first.headers[HttpHeaders.etagHeader]?.first;
+    final lastModified = first.headers[HttpHeaders.lastModifiedHeader]?.first;
+    var nextOffset = firstRange.end + 1;
+    var failed = false;
+    final deadline = DateTime.now().add(_mediaBodyTimeout);
+    Future<void> readBlocks() async {
+      while (!failed && !_closing && nextOffset < total && DateTime.now().isBefore(deadline)) {
+        final start = nextOffset;
+        final end = start + _blockSize < total ? start + _blockSize - 1 : total - 1;
+        nextOffset = end + 1;
+        final range = 'bytes=$start-$end';
+        final part = await _readSegment(uri, stream, request, rangeOverride: range);
+        final span = _parseContentRange(part.headers);
+        if (!part.complete || span == null || span.start != start || span.end != end || span.total != total ||
+            (etag != null && part.headers[HttpHeaders.etagHeader]?.first != etag) ||
+            (lastModified != null && part.headers[HttpHeaders.lastModifiedHeader]?.first != lastModified)) {
+          failed = true;
+          return;
+        }
+        bytes.setAll(start, part.body!);
+      }
+    }
+    await Future.wait(List.generate(3, (_) => readBlocks()));
+    if (failed || _closing || nextOffset < total) return null;
+    final headers = {...first.headers};
+    final partialRequested = request.headers.value(HttpHeaders.rangeHeader) != null;
+    if (partialRequested) {
+      headers[HttpHeaders.contentRangeHeader] = ['bytes 0-${total - 1}/$total'];
+    } else {
+      headers.remove(HttpHeaders.contentRangeHeader);
+    }
+    mediaBlockSuccesses++;
+    return _HlsSegmentResponse(
+      uri, partialRequested ? HttpStatus.partialContent : HttpStatus.ok, total, total,
+      body: bytes, headers: headers,
+    );
+  }
+
+  static ({int start, int end, int total})? _parseContentRange(Map<String, List<String>> headers) {
+    final value = headers[HttpHeaders.contentRangeHeader]?.first ?? '';
+    final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$').firstMatch(value);
+    if (match == null) return null;
+    final start = int.parse(match[1]!);
+    final end = int.parse(match[2]!);
+    final total = int.parse(match[3]!);
+    if (start > end || end >= total) return null;
+    return (start: start, end: end, total: total);
+  }
+
+  Future<_HlsSegmentResponse> _readSegment(Uri sourceUri, TvStream? stream, HttpRequest request, {String? rangeOverride}) async {
     HttpClientRequest? upstreamRequest;
     var stage = 'connect';
     int? status;
@@ -519,6 +610,7 @@ class LocalHlsProxy {
         final value = request.headers.value(name);
         if (value != null) outbound.headers.set(name, value);
       }
+      if (rangeOverride != null) outbound.headers.set(HttpHeaders.rangeHeader, rangeOverride);
       stage = 'headers';
       final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
       status = upstream.statusCode;
@@ -536,6 +628,9 @@ class LocalHlsProxy {
       await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
         body.add(chunk);
         bytes += chunk.length;
+        if (rangeOverride != null && bytes > _maxBlockSegmentSize) {
+          throw const HttpException('Segment exceeds range buffer');
+        }
       }
       if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
 

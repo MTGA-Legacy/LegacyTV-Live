@@ -397,6 +397,64 @@ void main() {
     expect(proxy.mediaFailures, 0);
   });
 
+  test('整段被截断后按 206 范围拼接，后续优先按已验证的范围请求', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final root = 'http://127.0.0.1:${upstream.port}';
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(url: '$root/live.m3u8', source: 'bkliveinfo');
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    const size = 600000;
+    final sample = List<int>.generate(size, (i) => (i ~/ 251) % 251);
+    var fullRequests = 0;
+    upstream.listen((request) async {
+      final response = request.response;
+      if (request.uri.path == '/live.m3u8') {
+        response.write('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:5,\n1.ts\n');
+      } else {
+        final range = RegExp(r'^bytes=(\d+)-(\d+)$')
+            .firstMatch(request.headers.value(HttpHeaders.rangeHeader) ?? '');
+        if (range == null) {
+          fullRequests++;
+          final socket = await response.detachSocket(writeHeaders: false);
+          socket.add(ascii.encode('HTTP/1.1 200 OK\r\nContent-Length: $size\r\nConnection: close\r\n\r\nABC'));
+          await socket.flush();
+          await socket.close();
+          return;
+        }
+        final start = int.parse(range[1]!);
+        final end = int.parse(range[2]!);
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$size');
+        response.contentLength = end - start + 1;
+        response.add(sample.sublist(start, end + 1));
+      }
+      await response.close();
+    });
+    await proxy.start();
+    final manifest = await (await client.getUrl(Uri.parse(proxy.playlistUrl!))).close();
+    final uri = Uri.parse((await manifest.transform(utf8.decoder).join()).trim().split('\n').last);
+    final full = await (await client.getUrl(uri)).close();
+    expect(full.statusCode, HttpStatus.ok);
+    expect(full.contentLength, size);
+    expect(await full.expand((chunk) => chunk).toList(), orderedEquals(sample));
+    final startToEnd = await client.getUrl(uri);
+    startToEnd.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final partial = await startToEnd.close();
+    expect(partial.statusCode, HttpStatus.partialContent);
+    expect(partial.headers.value(HttpHeaders.contentRangeHeader), 'bytes 0-${size - 1}/$size');
+    expect(await partial.expand((chunk) => chunk).toList(), orderedEquals(sample));
+    expect(fullRequests, 1);
+    expect(proxy.mediaBlockRecoveries, 1);
+    expect(proxy.mediaBlockSuccesses, 2);
+  });
+
   test('备用候选锁定并按清晰度选择 master 清单档位', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final root = 'http://127.0.0.1:${upstream.port}/';
