@@ -175,7 +175,19 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
     private void updateVideoTrack() {
         if (videoWidth != 0) return;
         IMedia.VideoTrack track = player.getCurrentVideoTrack();
-        if (track == null) return;
+        if (track == null || track.width <= 0 || track.height <= 0) {
+            for (int index = 0; index < media.getTrackCount(); index++) {
+                IMedia.Track candidate = media.getTrack(index);
+                if (candidate instanceof IMedia.VideoTrack) {
+                    IMedia.VideoTrack videoTrack = (IMedia.VideoTrack) candidate;
+                    if (videoTrack.width > 0 && videoTrack.height > 0) {
+                        track = videoTrack;
+                        break;
+                    }
+                }
+            }
+        }
+        if (track == null || track.width <= 0 || track.height <= 0) return;
         int orientation = track.orientation;
         // A quarter turn swaps axes and pixel aspect ratio.
         if (orientation >= IMedia.VideoTrack.Orientation.LeftTop
@@ -306,9 +318,9 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             audioStarted = true;
             renderingStarted("audio");
         }
+        if (stats.displayedPictures > 0 && videoWidth == 0) updateVideoTrack();
         if (!videoStarted && stats.displayedPictures > 0) {
             videoStarted = true;
-            updateVideoTrack();
             renderingStarted("video");
             if (pauseOnVideo) {
                 pauseOnVideo = false;
@@ -356,7 +368,6 @@ public class FijkPlayer implements MethodChannel.MethodCallHandler {
             case MediaPlayer.Event.Playing:
                 source.setVolume(pauseOnVideo ? 0 : volume);
                 if (speed != 1.0f) source.setRate(speed);
-                updateBuffering(100);
                 updateDuration(source.getLength());
                 if (state == PREPARING) changeState(PREPARED);
                 if (playRequested || pauseOnVideo) {

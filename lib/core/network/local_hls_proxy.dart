@@ -8,7 +8,7 @@ import '../log/logger.dart';
 import '../tv/models.dart';
 import '../tv/tv_store.dart';
 
-/// Keeps IJK attached to one loopback playlist URL while the short-lived
+/// Keeps the player attached to one loopback playlist URL while the short-lived
 /// Yangshipin URL is refreshed in TvStore. Playlists, keys and media segments
 /// pass through this server so every request uses the current CDN token and
 /// the Android 4.4 player never talks to an expired URL directly.
@@ -47,6 +47,8 @@ class LocalHlsProxy {
   String? lastMediaErrorType;
   int mediaCancelled = 0;
   int? lastMediaDurationMs;
+  int mediaFailovers = 0;
+  String? lastMediaHost;
   int? lastVariantWidth;
   int? lastVariantHeight;
   double? lastVariantFrameRate;
@@ -61,6 +63,10 @@ class LocalHlsProxy {
   String? _lastManifestText;
   String? lastManifestErrorType;
   String? lastManifestErrorStage;
+  final _segmentRoutes = <Uri, _HlsSegmentRoute>{};
+  final _pendingManifests = <String, Future<_HlsPlaylist>>{};
+  final _preferredCandidates = <int, String>{};
+  String? _playbackScope;
 
   Map<String, dynamic> get diagnostics => {
         'manifestRequests': manifestRequests,
@@ -86,6 +92,8 @@ class LocalHlsProxy {
         'lastMediaErrorStage': lastMediaErrorStage,
         'lastMediaErrorType': lastMediaErrorType,
         'mediaCancelled': mediaCancelled,
+        'mediaFailovers': mediaFailovers,
+        'lastMediaHost': lastMediaHost,
         'lastMediaDurationMs': lastMediaDurationMs,
         'lastVariantWidth': lastVariantWidth,
         'lastVariantHeight': lastVariantHeight,
@@ -118,6 +126,11 @@ class LocalHlsProxy {
   String _localMediaUrl(Uri source) {
     final encoded = base64Url.encode(utf8.encode(source.toString())).replaceAll('=', '');
     return 'http://127.0.0.1:${_server!.port}/hls?url=$encoded';
+  }
+
+  void _rememberSegment(Uri source, _HlsSegmentRoute route) {
+    _segmentRoutes[source] = route;
+    if (_segmentRoutes.length > 128) _segmentRoutes.remove(_segmentRoutes.keys.first);
   }
 
   Future<void> start() {
@@ -175,20 +188,29 @@ class LocalHlsProxy {
     }
 
     final allCandidates = stream.candidates.isEmpty ? <String>[stream.url] : stream.candidates;
+    final scope = _scopeFor(stream);
+    if (_playbackScope != scope) {
+      _playbackScope = scope;
+      _preferredCandidates.clear();
+      _segmentRoutes.clear();
+    }
     final streamKey = '${stream.url}|${stream.quality.key}|${allCandidates.join("\u001f")}';
     final requestedIndex = int.tryParse(request.uri.queryParameters['candidate'] ?? '0') ?? 0;
     final startIndex = requestedIndex.clamp(0, allCandidates.length - 1).toInt();
     lastCandidateIndex = startIndex;
     final candidates = <String>[...allCandidates.skip(startIndex), ...allCandidates.take(startIndex)];
+    final preferred = _preferredCandidates[startIndex];
+    if (preferred != null) {
+      final position = candidates.indexWhere((candidate) => _candidateIdentity(candidate) == preferred);
+      if (position > 0) candidates.insert(0, candidates.removeAt(position));
+    }
     final startedAt = DateTime.now();
     var lastStatusCode = HttpStatus.badGateway;
     var writingResponse = false;
     final encryptionMethods = <String>{};
-    for (var offset = 0; offset < candidates.length; offset++) {
-      final candidate = candidates[offset];
-      final candidateIndex = (startIndex + offset) % allCandidates.length;
+    for (final candidate in candidates) {
+      final candidateIndex = allCandidates.indexOf(candidate);
       final candidateStartedAt = DateTime.now();
-      final deadline = candidateStartedAt.add(_manifestRequestTimeout);
       lastStatusCode = HttpStatus.badGateway;
       lastCandidateIndex = candidateIndex;
       lastCandidateHost = Uri.tryParse(candidate)?.host;
@@ -196,7 +218,9 @@ class LocalHlsProxy {
         // 单个 CDN 节点不能占满短令牌窗口；总计时到期就切备用入口。
         // 清单请求必须有总截止时间。旧实现把连接、响应头和正文分别
         // 计时，坏节点一次就可能阻塞约 9 秒，电视看起来像“卡在上一台”。
-        var fetched = await _fetchManifest(Uri.parse(candidate), stream, deadline);
+        final playlist = await _mediaPlaylist(Uri.parse(candidate), stream);
+        final fetched = playlist.fetched;
+        final variant = playlist.variant;
         lastManifestErrorType = null;
         lastManifestErrorStage = null;
         lastStatusCode = fetched.statusCode;
@@ -205,27 +229,11 @@ class LocalHlsProxy {
           continue;
         }
 
-        // 官方地址有时是 master playlist。若把 master 中的 variant 直接
-        // 交给 IJK，variant 地址不会经过本地代理，短令牌过期后会出现“有
-        // 声无画面、十秒冻结”。这里拍平一层，只把媒体清单交给播放器。
-        final variant = _firstVariant(fetched.text, fetched.uri, stream.quality);
         lastVariantWidth = variant?.width;
         lastVariantHeight = variant?.height;
         lastVariantFrameRate = variant?.frameRate;
         lastVariantBandwidth = variant?.bandwidth;
         lastVariantQuality = stream.quality.key;
-        if (variant != null) {
-          // 主清单选档后的媒体清单也必须受同一个总截止时间约束。
-          // 如果只限制主清单，坏 CDN 会在这里按连接、响应头和正文
-          // 分段等待，Android 4.4 首次进入会再次出现数秒空等。
-          fetched = await _fetchManifest(variant.uri, stream, deadline);
-          lastStatusCode = fetched.statusCode;
-          if (fetched.statusCode != HttpStatus.ok || !fetched.text.trimLeft().startsWith('#EXTM3U')) {
-            _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
-            continue;
-          }
-        }
-
         final manifest = fetched.text;
         lastMediaSequence = _mediaSequence(manifest);
         lastSegmentCount = _segmentCount(manifest);
@@ -237,6 +245,9 @@ class LocalHlsProxy {
           _recordCandidate(candidateIndex, fetched.statusCode, candidateStartedAt, false);
           continue;
         }
+        final firstSequence = lastMediaSequence;
+        var segmentOffset = 0;
+        final canFailOver = candidates.length > 1 && !_hasLinkedResources(manifest);
         final rewritten = manifest.split('\n').map((line) {
           final trimmed = line.trimRight();
           if (trimmed.isEmpty) return trimmed;
@@ -245,7 +256,19 @@ class LocalHlsProxy {
             return 'URI="${_localMediaUrl(uri)}"';
           });
           if (withAttributes.startsWith('#')) return withAttributes;
-          return _localMediaUrl(_resolvePlaylistUri(sourceUri, withAttributes));
+          final source = _resolvePlaylistUri(sourceUri, withAttributes);
+          if (canFailOver && firstSequence != null) {
+            _rememberSegment(source, _HlsSegmentRoute(
+              stream: stream,
+              scope: scope,
+              startIndex: startIndex,
+              primary: candidate,
+              candidates: candidates,
+              sequence: firstSequence + segmentOffset,
+            ));
+          }
+          segmentOffset++;
+          return _localMediaUrl(source);
         }).join('\n');
 
         writingResponse = true;
@@ -348,132 +371,210 @@ class LocalHlsProxy {
     final startedAt = DateTime.now();
     final id = ++mediaRequests;
     final response = request.response;
-    HttpClientRequest? upstreamRequest;
-    int? status;
-    int? expected;
-    var bytes = 0;
-    var fetchAttempts = 0;
-    var stage = 'connect';
-    var committed = false;
+    final route = _segmentRoutes[sourceUri];
+    var segment = await _fetchSegment(sourceUri, route?.stream ?? store.stream, request);
+    var deliveredFromBackup = false;
+    final attempted = {sourceUri};
+    if (!segment.complete && route != null && _routeIsCurrent(route) && !_closing) {
+      final failed = segment;
+      // 已下载失败的签名地址不重放。用备用清单找到同一序号及文件名，
+      // 保证换线路时仍是同一个节目分片。
+      for (final candidate in route.candidates.where((value) => value != route.primary).take(2)) {
+        if (!_routeIsCurrent(route) || _closing) break;
+        final current = store.stream!;
+        final identity = _candidateIdentity(candidate);
+        final url = [current.url, ...current.candidates]
+            .firstWhere((value) => _candidateIdentity(value) == identity, orElse: () => candidate);
+        final fallback = await _alternateSegment(route, Uri.parse(url), current, sourceUri);
+        if (fallback == null || !attempted.add(fallback) || !_routeIsCurrent(route)) continue;
+        final replacement = await _fetchSegment(fallback, route.stream, request);
+        if (!replacement.complete) continue;
+        segment = replacement;
+        deliveredFromBackup = true;
+        if (_routeIsCurrent(route)) _preferredCandidates[route.startIndex] = identity;
+        DiagnosticsStore.record('hls_segment_failover', {
+          'requestId': id,
+          'sequence': route.sequence,
+          'fromHost': sourceUri.host,
+          'toHost': fallback.host,
+          'firstStatus': failed.status,
+          'firstBytes': failed.bytes,
+          'firstExpectedBytes': failed.expected,
+        });
+        break;
+      }
+    }
+
     var success = false;
-    var cancelled = false;
-    String? errorType;
+    var stage = segment.stage;
+    var errorType = segment.errorType;
     try {
-      final stream = store.stream;
-      Uint8List? completeBody;
-      HttpClientResponse? completedResponse;
-      for (var attempt = 0; attempt < 2; attempt++) {
-        fetchAttempts++;
-        final outbound = await _open(sourceUri, _mediaConnectTimeout);
-        upstreamRequest = outbound;
-        outbound.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
-        outbound.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
-        outbound.headers.set(HttpHeaders.acceptHeader, '*/*');
-        outbound.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-        outbound.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-        for (final name in [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
-          final value = request.headers.value(name);
-          if (value != null) outbound.headers.set(name, value);
+      final body = segment.body;
+      final upstreamStatus = segment.status;
+      response.statusCode = upstreamStatus != null && (body != null || upstreamStatus >= 400)
+          ? upstreamStatus
+          : HttpStatus.badGateway;
+      if (body != null) {
+        stage = 'downstream';
+        response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate');
+        response.headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
+        for (final entry in segment.headers.entries) {
+          response.headers.set(entry.key, entry.value);
         }
-        stage = 'headers';
-        final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
-        status = upstream.statusCode;
-        if (status < 200 || status >= 300) {
-          stage = 'status';
-          await upstream.timeout(_mediaBodyTimeout).drain<void>();
-          response.statusCode = status;
-          committed = true;
-          await response.close().timeout(_mediaBodyTimeout);
-          return;
-        }
-
-        expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
-        bytes = 0;
-        final body = BytesBuilder(copy: false);
-        try {
-          stage = 'body';
-          await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
-            body.add(chunk);
-            bytes += chunk.length;
-          }
-          if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
-          completedResponse = upstream;
-          completeBody = body.takeBytes();
-          break;
-        } catch (error) {
-          errorType = error.runtimeType.toString();
-          if (attempt == 1) rethrow;
-          stage = 'retry';
-          outbound.abort();
-        }
+        response.contentLength = body.length;
+        response.add(body);
       }
-      final upstream = completedResponse;
-      final body = completeBody;
-      final completedStatus = status;
-      if (upstream == null || body == null || completedStatus == null) {
-        throw const HttpException('Incomplete body');
-      }
-
-      response.statusCode = completedStatus;
-      response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache, no-store, must-revalidate');
-      response.headers.set(HttpHeaders.accessControlAllowOriginHeader, '*');
-      for (final name in [
-        HttpHeaders.contentTypeHeader, HttpHeaders.contentRangeHeader, HttpHeaders.acceptRangesHeader,
-        HttpHeaders.etagHeader, HttpHeaders.lastModifiedHeader,
-      ]) {
-        final value = upstream.headers[name];
-        if (value != null) response.headers.set(name, value);
-      }
-      stage = 'downstream';
-      if (expected != null) response.contentLength = expected;
-      response.add(body);
-      committed = true;
       await response.close().timeout(_mediaBodyTimeout);
-      success = true;
+      success = body != null;
     } catch (error) {
+      stage = 'downstream';
       errorType = error.runtimeType.toString();
-      cancelled = _closing || stage == 'downstream';
-      upstreamRequest?.done.ignore();
-      upstreamRequest?.abort();
-      try {
-        if (!committed) {
-          response.headers.removeAll(HttpHeaders.contentRangeHeader);
-          response.statusCode = HttpStatus.badGateway;
-        }
-        await response.close().timeout(_mediaBodyTimeout);
-      } catch (_) {
-        // 已提交的短正文只能关闭连接，不能改写为新的 HTTP 响应。
-      }
     } finally {
+      final cancelled = !success && (_closing || stage == 'downstream');
       if (cancelled) {
         mediaCancelled++;
       } else if (success) {
         mediaSuccesses++;
+        if (deliveredFromBackup) mediaFailovers++;
         consecutiveMediaFailures = 0;
       } else {
         mediaFailures++;
         consecutiveMediaFailures++;
       }
-      lastMediaStatusCode = status;
-      lastMediaBytes = bytes;
-      lastMediaExpectedBytes = expected;
+      lastMediaStatusCode = segment.status;
+      lastMediaBytes = segment.bytes;
+      lastMediaExpectedBytes = segment.expected;
+      lastMediaHost = segment.uri.host;
       lastMediaDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
       lastMediaErrorStage = success ? null : stage;
       lastMediaErrorType = errorType;
       DiagnosticsStore.record('hls_segment', {
         'requestId': id,
-        'host': sourceUri.host,
-        'statusCode': status,
+        'host': lastMediaHost,
+        'statusCode': segment.status,
         'elapsedMs': lastMediaDurationMs,
-        'bytes': bytes,
-        'expectedBytes': expected,
-        'attempts': fetchAttempts,
+        'bytes': segment.bytes,
+        'expectedBytes': segment.expected,
         'success': success,
         'cancelled': cancelled,
+        'failover': deliveredFromBackup,
         if (!success) 'stage': stage,
         if (errorType != null) 'errorType': errorType,
       });
     }
+  }
+
+  String _scopeFor(TvStream stream) => '${store.provider.id}|${store.current?.id}|${stream.quality.key}|${stream.catchup}';
+
+  static String _candidateIdentity(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url;
+    return '${uri.authority}:${uri.path}';
+  }
+
+  bool _routeIsCurrent(_HlsSegmentRoute route) {
+    final stream = store.stream;
+    return stream != null && route.scope == _playbackScope && route.scope == _scopeFor(stream);
+  }
+
+  static bool _hasLinkedResources(String manifest) =>
+      manifest.contains('#EXT-X-BYTERANGE') ||
+      manifest.contains('#EXT-X-MAP') ||
+      RegExp(r'^#EXT-X-KEY:(?!METHOD=NONE(?:[,\r\n]|$))', multiLine: true).hasMatch(manifest);
+
+  Future<Uri?> _alternateSegment(_HlsSegmentRoute route, Uri candidate, TvStream stream, Uri source) async {
+    try {
+      final playlist = (await _mediaPlaylist(candidate, stream)).fetched;
+      if (playlist.statusCode != HttpStatus.ok || !playlist.text.trimLeft().startsWith('#EXTM3U') ||
+          _hasLinkedResources(playlist.text)) return null;
+      final start = _mediaSequence(playlist.text);
+      if (start == null || start > route.sequence) return null;
+      final segments = playlist.text.split('\n').map((line) => line.trim()).where((line) => line.isNotEmpty && !line.startsWith('#'));
+      final matching = segments.skip(route.sequence - start).iterator;
+      if (!matching.moveNext()) return null;
+      final uri = _resolvePlaylistUri(playlist.uri, matching.current);
+      if (uri.pathSegments.isEmpty || source.pathSegments.isEmpty ||
+          uri.pathSegments.last != source.pathSegments.last) return null;
+      return uri;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<_HlsSegmentResponse> _fetchSegment(Uri sourceUri, TvStream? stream, HttpRequest request) async {
+    HttpClientRequest? upstreamRequest;
+    var stage = 'connect';
+    int? status;
+    int? expected;
+    var bytes = 0;
+    try {
+      final outbound = await _open(sourceUri, _mediaConnectTimeout);
+      upstreamRequest = outbound;
+      outbound.headers.set(HttpHeaders.userAgentHeader, stream?.headers['User-Agent'] ?? stream?.headers['user-agent'] ?? 'qqlive');
+      outbound.headers.set(HttpHeaders.refererHeader, stream?.headers['Referer'] ?? stream?.headers['referer'] ?? 'https://live.cctv.cn/');
+      outbound.headers.set(HttpHeaders.acceptHeader, '*/*');
+      outbound.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      outbound.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      for (final name in [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
+        final value = request.headers.value(name);
+        if (value != null) outbound.headers.set(name, value);
+      }
+      stage = 'headers';
+      final upstream = await outbound.close().timeout(_mediaHeadersTimeout);
+      status = upstream.statusCode;
+      if (status < 200 || status >= 300) {
+        stage = 'status';
+        await upstream.timeout(_mediaBodyTimeout).drain<void>();
+        return _HlsSegmentResponse(sourceUri, status, expected, bytes, stage: stage);
+      }
+
+      expected = upstream.contentLength >= 0 ? upstream.contentLength : null;
+      // Signed HLS segment URLs can be one-use. Read and validate the one response
+      // before forwarding it, but never replay that same signed URL on a short body.
+      stage = 'body';
+      final body = BytesBuilder(copy: false);
+      await for (final chunk in upstream.timeout(_mediaBodyTimeout)) {
+        body.add(chunk);
+        bytes += chunk.length;
+      }
+      if (expected != null && bytes != expected) throw const HttpException('Incomplete body');
+
+      if (status == HttpStatus.partialContent) {
+        final contentRange = upstream.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        final range = RegExp(r'^bytes (\d+)-(\d+)/(?:\d+|\*)$').firstMatch(contentRange);
+        if (range == null || int.parse(range[2]!) - int.parse(range[1]!) + 1 != bytes) {
+          throw const HttpException('Invalid range response');
+        }
+      }
+      final headers = <String, List<String>>{};
+      for (final name in [
+        HttpHeaders.contentTypeHeader, HttpHeaders.contentRangeHeader, HttpHeaders.acceptRangesHeader,
+        HttpHeaders.etagHeader, HttpHeaders.lastModifiedHeader,
+      ]) {
+        final value = upstream.headers[name];
+        if (value != null) headers[name] = value;
+      }
+      return _HlsSegmentResponse(sourceUri, status, expected, bytes, body: body.takeBytes(), headers: headers);
+    } catch (error) {
+      upstreamRequest?.done.ignore();
+      upstreamRequest?.abort();
+      return _HlsSegmentResponse(sourceUri, status, expected, bytes, stage: stage, errorType: error.runtimeType.toString());
+    }
+  }
+
+  Future<_HlsPlaylist> _mediaPlaylist(Uri uri, TvStream stream) {
+    final key = '${stream.quality.key}|$uri';
+    return _pendingManifests[key] ??= _loadMediaPlaylist(uri, stream).whenComplete(() {
+      _pendingManifests.remove(key);
+    });
+  }
+
+  Future<_HlsPlaylist> _loadMediaPlaylist(Uri uri, TvStream stream) async {
+    final deadline = DateTime.now().add(_manifestRequestTimeout);
+    final root = await _fetchManifest(uri, stream, deadline);
+    final variant = root.statusCode == HttpStatus.ok ? _firstVariant(root.text, root.uri, stream.quality) : null;
+    final media = variant == null ? root : await _fetchManifest(variant.uri, stream, deadline);
+    return _HlsPlaylist(media, variant);
   }
 
   // Future.timeout 不会撤销底层 getUrl。迟到的请求必须主动归还连接池。
@@ -656,6 +757,51 @@ class _HlsManifest {
   final Uri uri;
 
   const _HlsManifest(this.statusCode, this.text, this.uri);
+}
+
+class _HlsPlaylist {
+  final _HlsManifest fetched;
+  final _HlsVariant? variant;
+
+  const _HlsPlaylist(this.fetched, this.variant);
+}
+
+class _HlsSegmentRoute {
+  final TvStream stream;
+  final String scope;
+  final int startIndex;
+  final String primary;
+  final List<String> candidates;
+  final int sequence;
+
+  const _HlsSegmentRoute({
+    required this.stream,
+    required this.scope,
+    required this.startIndex,
+    required this.primary,
+    required this.candidates,
+    required this.sequence,
+  });
+}
+
+class _HlsSegmentResponse {
+  final Uri uri;
+  final int? status;
+  final int? expected;
+  final int bytes;
+  final Uint8List? body;
+  final Map<String, List<String>> headers;
+  final String stage;
+  final String? errorType;
+
+  const _HlsSegmentResponse(this.uri, this.status, this.expected, this.bytes, {
+    this.body,
+    this.headers = const {},
+    this.stage = 'complete',
+    this.errorType,
+  });
+
+  bool get complete => body != null;
 }
 
 class _HlsVariant {

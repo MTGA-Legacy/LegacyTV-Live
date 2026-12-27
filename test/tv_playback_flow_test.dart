@@ -348,6 +348,55 @@ void main() {
     expect(second, contains('/hls?url='));
   });
 
+  test('主线路分片截断时使用备用清单中的同一分片', () async {
+    final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final root = 'http://127.0.0.1:${upstream.port}';
+    final store = TvStore(provider: _FakeProvider())
+      ..stream = TvStream(url: '$root/primary/live.m3u8', candidates: [
+        '$root/primary/live.m3u8',
+        '$root/backup/live.m3u8',
+      ]);
+    final proxy = LocalHlsProxy(store: store);
+    final client = HttpClient();
+    final paths = <String>[];
+    addTearDown(() async {
+      client.close(force: true);
+      await proxy.close();
+      await upstream.close(force: true);
+      store.dispose();
+    });
+    upstream.listen((request) async {
+      final path = request.uri.path;
+      paths.add(path);
+      final response = request.response;
+      if (path == '/primary/live.m3u8') {
+        response.write('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:5,\n101.ts\n');
+      } else if (path == '/backup/live.m3u8') {
+        response.write('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:5,\n100.ts\n#EXTINF:5,\n101.ts\n');
+      } else if (path == '/primary/101.ts') {
+        final socket = await response.detachSocket(writeHeaders: false);
+        socket.add(ascii.encode('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABC'));
+        await socket.flush();
+        await socket.close();
+        return;
+      } else if (path == '/backup/101.ts') {
+        response.write('COMPLETE');
+      } else {
+        response.statusCode = HttpStatus.notFound;
+      }
+      await response.close();
+    });
+    await proxy.start();
+    final manifest = await (await client.getUrl(Uri.parse(proxy.playlistUrl!))).close();
+    final media = (await manifest.transform(utf8.decoder).join()).trim().split('\n').last;
+    final segment = await (await client.getUrl(Uri.parse(media))).close();
+    expect(segment.statusCode, HttpStatus.ok);
+    expect(await segment.transform(utf8.decoder).join(), 'COMPLETE');
+    expect(paths, ['/primary/live.m3u8', '/primary/101.ts', '/backup/live.m3u8', '/backup/101.ts']);
+    expect(proxy.mediaFailovers, 1);
+    expect(proxy.mediaFailures, 0);
+  });
+
   test('备用候选锁定并按清晰度选择 master 清单档位', () async {
     final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final root = 'http://127.0.0.1:${upstream.port}/';

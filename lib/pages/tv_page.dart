@@ -358,7 +358,8 @@ class _TvPageState extends State<TvPage> {
           children: [
             FijkView(
               player: player.player,
-              fit: FijkFit.contain,
+              // The outer aspect ratio already uses the actual video size when known.
+              fit: FijkFit.fill,
               color: Colors.black,
               fs: false,
               panelBuilder: (_, __, ___, ____, _____) => const SizedBox.shrink(),
